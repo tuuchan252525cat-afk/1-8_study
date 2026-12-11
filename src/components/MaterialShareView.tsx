@@ -1,213 +1,162 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
-import { MaterialSubject, StudyMaterial } from '../types';
+import { DriveFolder, DriveMaterial } from '../types';
 import { getLastSeenAt, markSectionSeen, isItemUnseenNew } from '../utils/newBadge';
-import { FullscreenMaterialModal } from './FullscreenMaterialModal';
-import { PdfCanvasViewer } from './PdfCanvasViewer';
-import { usePdfBlobUrl, downloadUrlAsFile } from '../utils/pdfUtils';
 import {
-  prepareFileForFirestore,
-  formatFileSizeLabel,
-  isPdfFile,
-  MAX_UPLOAD_FILE_BYTES,
-} from '../utils/fileProcessing';
-import {
-  resolveMaterialFileData,
-  getCachedReassembledFileData,
-} from '../utils/firebase';
+  MATERIAL_SUBJECT_TABS,
+  MATERIAL_FOLDER_SUBJECTS,
+  isGasApiUrlConfigured,
+  normalizeGasMaterialsPayload,
+  resolveSubjectFolderLink,
+  formatDriveSizeMB,
+  formatDriveUpdatedAt,
+  getDriveFileKind,
+} from '../utils/gasMaterials';
 import {
   FileText,
   Image as ImageIcon,
-  FileCode,
+  File,
   Plus,
   X,
-  Check,
-  Printer,
   Maximize2,
-  Upload,
   BookOpen,
-  Download,
   ExternalLink,
-  Trash2,
-  AlertTriangle,
   RefreshCw,
   AlertCircle,
   Search,
   ArrowUpDown,
   ChevronRight,
   Eye,
-  ZoomIn,
+  FolderOpen,
   Loader2,
+  CheckCircle2,
 } from 'lucide-react';
 
+const MATERIALS_GAS_API_URL =
+  import.meta.env.VITE_MATERIALS_GAS_URL ||
+  'https://script.google.com/macros/s/AKfycbzjsgDc3Yq7n9QeWHuXCCaaCi02p8GhYcK30ljVWPZT_wQMCw0mDw6pQdSMPfiixB79TA/exec';
+
 export const MaterialShareView: React.FC = () => {
-  const {
-    materials,
-    addMaterial,
-    deleteMaterial,
-    setCurrentTab,
-    allSubjects,
-    cloudSyncError,
-    retryCloudSync,
-    students,
-  } = useApp();
+  const { setCurrentTab } = useApp();
 
-  const [activeSubject, setActiveSubject] = useState<MaterialSubject>('all');
+  const [driveMaterials, setDriveMaterials] = useState<DriveMaterial[]>([]);
+  const [driveFolders, setDriveFolders] = useState<DriveFolder[]>([]);
+  const [rootFolderUrl, setRootFolderUrl] = useState<string>('');
+
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [refreshSuccessNotice, setRefreshSuccessNotice] = useState<boolean>(false);
+
+  const [activeSubject, setActiveSubject] = useState<string>('すべて');
   const [activeMaterialId, setActiveMaterialId] = useState<string>('');
-  const [isUploadOpen, setIsUploadOpen] = useState<boolean>(false);
-  const [isFullscreenPreview, setIsFullscreenPreview] = useState<boolean>(false);
-  const [imgError, setImgError] = useState<boolean>(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [isRetryingSync, setIsRetryingSync] = useState<boolean>(false);
-
-  // Search and sort states
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
 
-  // Mobile sheet modal state
+  const [isAddGuideOpen, setIsAddGuideOpen] = useState<boolean>(false);
   const [isMobileDetailOpen, setIsMobileDetailOpen] = useState<boolean>(false);
+  const [isFullscreenPreview, setIsFullscreenPreview] = useState<boolean>(false);
 
-  // View mode: 'image' (JPG/PDF image sheet) vs 'text' (digital sections)
-  const [viewMode, setViewMode] = useState<'image' | 'text'>('image');
+  const initialLastSeenRef = useRef<number>(getLastSeenAt('materials'));
 
-  // Upload form state
-  const [newTitle, setNewTitle] = useState('');
-  const [newSubject, setNewSubject] = useState<MaterialSubject>('math');
-  const [newType, setNewType] = useState<'pdf' | 'image' | 'summary'>('image');
-  const [newDesc, setNewDesc] = useState('');
-  const [uploadedFilePreview, setUploadedFilePreview] = useState<string>('');
-  const [selectedUploadFile, setSelectedUploadFile] = useState<File | null>(null);
-  const [uploadedFileName, setUploadedFileName] = useState<string>('');
-  const [uploadedFileSize, setUploadedFileSize] = useState<string>('');
-  const [newSectionTitle, setNewSectionTitle] = useState('第1章：基本のポイント');
-  const [newContent, setNewContent] = useState('');
-  const [newFormula, setNewFormula] = useState('');
-  const [uploadSuccess, setUploadSuccess] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
+  const isApiConfigured = isGasApiUrlConfigured(MATERIALS_GAS_API_URL);
 
-  // Chunked file reassembly state & memory map
-  const [resolvedChunkMap, setResolvedChunkMap] = useState<Record<string, string>>({});
-  const [isLoadingChunks, setIsLoadingChunks] = useState(false);
-  const [chunkLoadError, setChunkLoadError] = useState<string | null>(null);
-  const [chunkRetryTick, setChunkRetryTick] = useState(0);
+  const fetchDriveMaterials = useCallback(async (showSuccessBanner = false) => {
+    if (!isGasApiUrlConfigured(MATERIALS_GAS_API_URL)) {
+      setDriveMaterials([]);
+      setDriveFolders([]);
+      setRootFolderUrl('');
+      setFetchError(null);
+      setHasLoadedOnce(true);
+      return;
+    }
 
-  // Student self-check list state
-  const [checkedPoints, setCheckedPoints] = useState<Record<string, boolean>>({});
+    setIsLoading(true);
+    setFetchError(null);
 
-  const subjectsConfig: { key: MaterialSubject; label: string }[] = [
-    { key: 'all', label: 'すべて' },
-    ...allSubjects.map((s) => ({ key: s.key as MaterialSubject, label: s.label })),
-  ];
+    try {
+      const response = await fetch(MATERIALS_GAS_API_URL, {
+        method: 'GET',
+        redirect: 'follow',
+      });
+
+      if (!response.ok) {
+        throw new Error(`GAS APIエラー (HTTP ${response.status})`);
+      }
+
+      const rawJson = await response.json();
+      if (rawJson && typeof rawJson.error === 'string' && rawJson.error) {
+        throw new Error(rawJson.error);
+      }
+
+      const normalized = normalizeGasMaterialsPayload(rawJson);
+      setRootFolderUrl(normalized.rootFolderUrl);
+      setDriveFolders(normalized.folders);
+      setDriveMaterials(normalized.materials);
+
+      if (showSuccessBanner) {
+        setRefreshSuccessNotice(true);
+        setTimeout(() => setRefreshSuccessNotice(false), 2500);
+      }
+    } catch (err: any) {
+      console.error('Failed to fetch materials from GAS API:', err);
+      setFetchError(
+        err?.message || 'Googleドライブからの教材一覧取得に失敗しました。しばらく経ってから再度お試しください。'
+      );
+    } finally {
+      setIsLoading(false);
+      setHasLoadedOnce(true);
+    }
+  }, []);
+
+  // Fetch from GAS API on initial view mount
+  useEffect(() => {
+    fetchDriveMaterials(false);
+  }, [fetchDriveMaterials]);
+
+  // Mark materials section seen for NEW badge
+  useEffect(() => {
+    markSectionSeen('materials');
+  }, [driveMaterials.length]);
 
   // Filter and sort materials
   const filteredMaterials = useMemo(() => {
-    return materials
+    return driveMaterials
       .filter((m) => {
-        // Subject filter
-        if (activeSubject !== 'all' && m.subject !== activeSubject) {
+        if (activeSubject !== 'すべて' && m.subject !== activeSubject) {
           return false;
         }
-        // Search query filter
         if (searchQuery.trim()) {
           const q = searchQuery.trim().toLowerCase();
-          const matchesTitle = (m.title || '').toLowerCase().includes(q);
-          const matchesAuthor = (m.authorNickname || '').toLowerCase().includes(q);
-          const matchesDesc = (m.description || '').toLowerCase().includes(q);
-          const matchesContent = (m.contentPreview || '').toLowerCase().includes(q);
-          return matchesTitle || matchesAuthor || matchesDesc || matchesContent;
+          return (
+            m.title.toLowerCase().includes(q) ||
+            m.fileName.toLowerCase().includes(q) ||
+            m.subject.toLowerCase().includes(q)
+          );
         }
         return true;
       })
       .sort((a, b) => {
-        const dateA = a.createdAt || '';
-        const dateB = b.createdAt || '';
-        if (sortOrder === 'newest') {
-          return dateB.localeCompare(dateA);
-        } else {
-          return dateA.localeCompare(dateB);
+        const tsA = Date.parse(a.updatedAt) || 0;
+        const tsB = Date.parse(b.updatedAt) || 0;
+        if (tsA !== tsB) {
+          return sortOrder === 'newest' ? tsB - tsA : tsA - tsB;
         }
+        return sortOrder === 'newest'
+          ? (b.updatedAt || '').localeCompare(a.updatedAt || '')
+          : (a.updatedAt || '').localeCompare(b.updatedAt || '');
       });
-  }, [materials, activeSubject, searchQuery, sortOrder]);
+  }, [driveMaterials, activeSubject, searchQuery, sortOrder]);
 
-  const selectedMaterial: StudyMaterial | undefined =
-    materials.find((m) => m.id === activeMaterialId) || filteredMaterials[0] || materials[0];
+  const selectedMaterial: DriveMaterial | undefined = useMemo(() => {
+    return (
+      filteredMaterials.find((m) => m.id === activeMaterialId) ||
+      driveMaterials.find((m) => m.id === activeMaterialId) ||
+      filteredMaterials[0]
+    );
+  }, [filteredMaterials, driveMaterials, activeMaterialId]);
 
-  // Track initial last-seen timestamp to highlight unseen NEW materials on this visit, then clear home badge
-  const initialLastSeenRef = useRef<number>(getLastSeenAt('materials'));
-  useEffect(() => {
-    markSectionSeen('materials');
-  }, [materials.length]);
-
-  // Reset image error state whenever selected material changes
-  useEffect(() => {
-    setImgError(false);
-  }, [selectedMaterial?.id]);
-
-  // Clean up local object URL previews on change or unmount
-  useEffect(() => {
-    return () => {
-      if (uploadedFilePreview && uploadedFilePreview.startsWith('blob:')) {
-        URL.revokeObjectURL(uploadedFilePreview);
-      }
-    };
-  }, [uploadedFilePreview]);
-
-  // Automatically fetch and reassemble Firestore subcollection chunks when viewing a >700KB material
-  useEffect(() => {
-    if (!selectedMaterial) return;
-    const direct =
-      selectedMaterial.fileType === 'pdf'
-        ? selectedMaterial.pdfUrl || selectedMaterial.imageUrl
-        : selectedMaterial.imageUrl || selectedMaterial.pdfUrl;
-    if (direct) {
-      setIsLoadingChunks(false);
-      setChunkLoadError(null);
-      return;
-    }
-
-    if (!selectedMaterial.isChunked && !selectedMaterial.totalChunks) {
-      setIsLoadingChunks(false);
-      setChunkLoadError(null);
-      return;
-    }
-
-    const existing =
-      resolvedChunkMap[selectedMaterial.id] ||
-      getCachedReassembledFileData('materials', selectedMaterial.id);
-    if (existing) {
-      if (!resolvedChunkMap[selectedMaterial.id]) {
-        setResolvedChunkMap((prev) => ({ ...prev, [selectedMaterial.id]: existing }));
-      }
-      setIsLoadingChunks(false);
-      setChunkLoadError(null);
-      return;
-    }
-
-    let cancelled = false;
-    setIsLoadingChunks(true);
-    setChunkLoadError(null);
-
-    resolveMaterialFileData(selectedMaterial, 'materials')
-      .then((reassembled) => {
-        if (cancelled) return;
-        if (reassembled) {
-          setResolvedChunkMap((prev) => ({ ...prev, [selectedMaterial.id]: reassembled }));
-        }
-        setIsLoadingChunks(false);
-      })
-      .catch((err: any) => {
-        if (cancelled) return;
-        console.error('Failed to load chunked material:', err);
-        setChunkLoadError(err?.message || '分割データの読み込みに失敗しました。');
-        setIsLoadingChunks(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedMaterial?.id, selectedMaterial?.isChunked, selectedMaterial?.totalChunks, chunkRetryTick]);
-
-  // Handle ESC key to close modals (fullscreen modal takes priority)
+  // Close modals on Escape key
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -216,7 +165,7 @@ export const MaterialShareView: React.FC = () => {
           return;
         }
         setIsMobileDetailOpen(false);
-        setIsUploadOpen(false);
+        setIsAddGuideOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -228,450 +177,120 @@ export const MaterialShareView: React.FC = () => {
     setIsMobileDetailOpen(true);
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setUploadError(null);
-
-    if (file.size > MAX_UPLOAD_FILE_BYTES) {
-      setSelectedUploadFile(null);
-      setUploadedFilePreview('');
-      setUploadedFileName('');
-      setUploadedFileSize('');
-      setUploadError('ファイルサイズが大きすぎます（最大5MBまで）');
-      e.target.value = '';
-      return;
-    }
-
-    const isPdf = isPdfFile(file);
-    const detectedType = isPdf ? 'pdf' : 'image';
-    setNewType(detectedType);
-    setSelectedUploadFile(file);
-    setUploadedFileName(file.name);
-    setUploadedFileSize(formatFileSizeLabel(file.size));
-
-    const objectUrl = URL.createObjectURL(file);
-    setUploadedFilePreview(objectUrl);
+  const renderFileBadgeIcon = (mat: DriveMaterial) => {
+    const kind = getDriveFileKind(mat.mimeType, mat.fileName);
+    if (kind === 'pdf') return <FileText className="w-5 h-5 text-rose-500" />;
+    if (kind === 'image') return <ImageIcon className="w-5 h-5 text-sky-500" />;
+    return <File className="w-5 h-5 text-emerald-600" />;
   };
 
-  const handleUploadSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim() || isSaving) return;
-
-    setUploadError(null);
-    setIsSaving(true);
-    try {
-      let preparedImageUrl: string | undefined;
-      let preparedPdfUrl: string | undefined;
-      let finalType: 'pdf' | 'image' | 'summary' = newType;
-      let finalSize = uploadedFileSize || '450 KB';
-      let finalMimeType: string | undefined;
-
-      if (selectedUploadFile) {
-        if (selectedUploadFile.size > MAX_UPLOAD_FILE_BYTES) {
-          throw new Error('ファイルサイズが大きすぎます（最大5MBまで）');
-        }
-        const prepared = await prepareFileForFirestore(selectedUploadFile);
-        finalType = prepared.fileType;
-        finalSize = prepared.fileSizeLabel;
-        finalMimeType = prepared.mimeType;
-        if (prepared.fileType === 'pdf') {
-          preparedPdfUrl = prepared.dataUrl;
-        } else {
-          preparedImageUrl = prepared.dataUrl;
-        }
-      }
-
-      await addMaterial({
-        title: newTitle.trim(),
-        subject: newSubject,
-        description: newDesc.trim() || '定期テスト問題用紙・対策プリント',
-        fileType: finalType,
-        fileSize: finalSize,
-        imageUrl: preparedImageUrl,
-        pdfUrl: preparedPdfUrl,
-        mimeType: finalMimeType,
-        contentPreview: newContent.trim() || '定期考査の実物問題用紙プレビューです。',
-        documentSections: [
-          {
-            title: newSectionTitle.trim() || '問題構成と要点',
-            content:
-              newContent.trim() ||
-              '問題用紙の実物画像・PDFを確認し、各設問の配点と時間配分を意識して演習してください。',
-            formula: newFormula.trim() || undefined,
-            keyPoints: [
-              '大問ごとの時間配分（大問1: 10分、大問2: 15分）を守る',
-              '計算ミスしやすい箇所を最後に必ず検算する',
-            ],
-          },
-        ],
-      });
-
-      setUploadSuccess(true);
-      setTimeout(() => {
-        setUploadSuccess(false);
-        setIsUploadOpen(false);
-        setNewTitle('');
-        setNewDesc('');
-        setNewContent('');
-        setNewFormula('');
-        setSelectedUploadFile(null);
-        setUploadedFilePreview('');
-        setUploadedFileName('');
-        setUploadedFileSize('');
-        setUploadError(null);
-        setIsSaving(false);
-      }, 800);
-    } catch (err: any) {
-      console.error('Upload failed:', err);
-      setUploadError(err?.message || 'アップロードとクラウド同期に失敗しました');
-      setIsSaving(false);
-    }
+  const renderFileTypeLabel = (mat: DriveMaterial) => {
+    const kind = getDriveFileKind(mat.mimeType, mat.fileName);
+    if (kind === 'pdf') return 'PDF';
+    if (kind === 'image') return 'IMAGE';
+    return 'FILE';
   };
-
-  const handleDeleteMaterial = async (id: string) => {
-    if (window.confirm('この教材を削除してもよろしいですか？（クラウドからも削除されます）')) {
-      try {
-        await deleteMaterial(id);
-        if (activeMaterialId === id) {
-          const remaining = materials.filter((m) => m.id !== id);
-          if (remaining.length > 0) {
-            setActiveMaterialId(remaining[0].id);
-          } else {
-            setActiveMaterialId('');
-            setIsMobileDetailOpen(false);
-          }
-        }
-      } catch (err: any) {
-        alert('削除エラー: ' + (err?.message || '削除に失敗しました'));
-      }
-    }
-  };
-
-  const handleManualSync = async () => {
-    setIsRetryingSync(true);
-    try {
-      await retryCloudSync();
-    } catch (e: any) {
-      console.error('Manual sync failed:', e);
-    } finally {
-      setIsRetryingSync(false);
-    }
-  };
-
-  const toggleCheck = (id: string) => {
-    setCheckedPoints((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
-  const resolvedChunkData = selectedMaterial
-    ? resolvedChunkMap[selectedMaterial.id] ||
-      getCachedReassembledFileData('materials', selectedMaterial.id)
-    : undefined;
-
-  const resolvedSelectedMaterial: StudyMaterial | undefined = selectedMaterial
-    ? {
-        ...selectedMaterial,
-        pdfUrl:
-          selectedMaterial.pdfUrl ||
-          (selectedMaterial.fileType === 'pdf' || selectedMaterial.chunkedField === 'pdfUrl'
-            ? resolvedChunkData
-            : undefined),
-        imageUrl:
-          selectedMaterial.imageUrl ||
-          (selectedMaterial.fileType !== 'pdf' && selectedMaterial.chunkedField !== 'pdfUrl'
-            ? resolvedChunkData
-            : undefined),
-      }
-    : undefined;
-
-  // Determine if active material is a PDF
-  const isSelectedPdf =
-    resolvedSelectedMaterial &&
-    (resolvedSelectedMaterial.fileType === 'pdf' ||
-      Boolean(resolvedSelectedMaterial.pdfUrl) ||
-      resolvedSelectedMaterial.imageUrl?.startsWith('data:application/pdf') ||
-      resolvedSelectedMaterial.imageUrl?.toLowerCase().endsWith('.pdf'));
-
-  const activePdfSource = resolvedSelectedMaterial?.pdfUrl || resolvedSelectedMaterial?.imageUrl;
-  const pdfBlobUrl = usePdfBlobUrl(isSelectedPdf ? activePdfSource : undefined);
 
   /**
-   * Reusable preview renderer for both Desktop right column & Mobile slide-up sheet
+   * Shared preview panel for Desktop right column & Mobile slide-up modal sheet
    */
   const renderPreviewContent = (isMobileModal: boolean = false) => {
     if (!selectedMaterial) return null;
 
+    const kind = getDriveFileKind(selectedMaterial.mimeType, selectedMaterial.fileName);
+    const updatedLabel = formatDriveUpdatedAt(selectedMaterial.updatedAt);
+
     return (
       <div className="space-y-4">
-        {/* Top View Mode Switcher & Tools Bar */}
+        {/* Top Action Bar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-100">
-          <div className="flex items-center gap-2">
-            <div className="flex items-center p-1 bg-stone-100 rounded-2xl border border-stone-200">
-              <button
-                onClick={() => setViewMode('image')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-black rounded-xl transition-all cursor-pointer ${
-                  viewMode === 'image'
-                    ? 'bg-[#1c603a] text-white shadow-2xs'
-                    : 'text-stone-600 hover:text-slate-900'
-                }`}
-              >
-                <ImageIcon className="w-3.5 h-3.5" />
-                <span>実物プレビュー</span>
-              </button>
-              <button
-                onClick={() => setViewMode('text')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-black rounded-xl transition-all cursor-pointer ${
-                  viewMode === 'text'
-                    ? 'bg-[#1c603a] text-white shadow-2xs'
-                    : 'text-stone-600 hover:text-slate-900'
-                }`}
-              >
-                <FileText className="w-3.5 h-3.5" />
-                <span>要点・公式解説</span>
-              </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[11px] font-black text-[#1c603a]">
+              <span>◎ {selectedMaterial.subject}</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-stone-500">{renderFileTypeLabel(selectedMaterial)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-stone-500 tabular-nums">
+                {formatDriveSizeMB(selectedMaterial.sizeMB)}
+              </span>
+            </div>
+            <h3 className="text-base font-black text-slate-900 truncate mt-0.5">
+              {selectedMaterial.title}
+            </h3>
+            <div className="text-[11px] font-medium text-stone-500 truncate mt-0.5">
+              {selectedMaterial.fileName}
+              {updatedLabel ? ` · 更新: ${updatedLabel}` : ''}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 self-end sm:self-auto flex-wrap">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {selectedMaterial.viewUrl && (
+              <a
+                href={selectedMaterial.viewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black transition-all shadow-2xs"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Googleドライブで開く / 保存</span>
+              </a>
+            )}
             <button
               type="button"
               onClick={() => setIsFullscreenPreview(true)}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black transition-all cursor-pointer shadow-2xs"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
               title="全画面で拡大表示"
             >
               <Maximize2 className="w-3.5 h-3.5" />
-              <span>{isMobileModal ? '拡大（全画面）' : '全画面で拡大'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>印刷</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDeleteMaterial(selectedMaterial.id)}
-              className="flex items-center gap-1 px-3 py-2 rounded-2xl bg-stone-100 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-stone-500 text-xs font-black transition-all cursor-pointer border border-stone-200"
-              title="この教材を削除する"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>削除</span>
+              <span>{isMobileModal ? '拡大' : '全画面'}</span>
             </button>
           </div>
         </div>
 
-        {/* Main Content Area: Image Sheet View vs Text Summary View */}
-        {viewMode === 'image' ? (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between text-xs text-stone-500 font-bold">
-              <span className="font-black text-slate-800">{selectedMaterial.title}</span>
-              <span>
-                {selectedMaterial.fileType.toUpperCase()} ({selectedMaterial.fileSize})
+        {/* Google Drive Embedded Iframe Preview */}
+        {selectedMaterial.previewUrl ? (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[11px] font-bold text-stone-500 px-1">
+              <span className="flex items-center gap-1.5">
+                {kind === 'pdf' ? (
+                  <FileText className="w-3.5 h-3.5 text-rose-500" />
+                ) : kind === 'image' ? (
+                  <ImageIcon className="w-3.5 h-3.5 text-sky-500" />
+                ) : (
+                  <File className="w-3.5 h-3.5 text-emerald-600" />
+                )}
+                <span>Googleドライブ プレビュー</span>
+              </span>
+              <span className="text-[10px] text-stone-400">
+                表示されない場合は「Googleドライブで開く / 保存」をお試しください
               </span>
             </div>
 
-            {/* Chunked File Loading / Error States */}
-            {isLoadingChunks ? (
-              <div className="p-10 sm:p-14 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-3">
-                <Loader2 className="w-8 h-8 animate-spin text-[#1c603a] mx-auto" />
-                <div className="text-sm font-black text-slate-800">
-                  分割ファイルを読み込み中...
-                </div>
-                <p className="text-xs text-stone-500 font-medium">
-                  クラウドからデータを結合しています（全{selectedMaterial.totalChunks || ''}チャンク）
-                </p>
-              </div>
-            ) : chunkLoadError ? (
-              <div className="p-8 sm:p-10 text-center bg-rose-50 rounded-3xl border border-rose-200 space-y-3">
-                <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto" />
-                <h4 className="text-sm font-black text-rose-900">データの読み込みに失敗しました</h4>
-                <p className="text-xs text-rose-700 font-medium">{chunkLoadError}</p>
-                <button
-                  type="button"
-                  onClick={() => setChunkRetryTick((t) => t + 1)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1c603a] text-white text-xs font-black cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>再読み込み</span>
-                </button>
-              </div>
-            ) : isSelectedPdf && activePdfSource ? (
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-stone-100 rounded-2xl border border-stone-200">
-                  <div className="flex items-center gap-2 text-xs font-black text-slate-800">
-                    <FileText className="w-4 h-4 text-rose-500" />
-                    <span>PDF文書プレビュー</span>
-                    <span className="text-[10px] text-stone-500 font-bold">
-                      ({selectedMaterial.fileSize})
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {pdfBlobUrl && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => downloadUrlAsFile(pdfBlobUrl, `${selectedMaterial.title}.pdf`)}
-                          className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white hover:bg-stone-200 border border-stone-300 text-slate-800 font-bold text-xs shadow-2xs cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>保存</span>
-                        </button>
-                        <a
-                          href={pdfBlobUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white hover:bg-stone-200 border border-stone-300 text-slate-800 font-bold text-xs shadow-2xs"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>開く</span>
-                        </a>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setIsFullscreenPreview(true)}
-                      className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#1c603a] hover:bg-[#154a2c] text-white font-bold text-xs shadow-2xs cursor-pointer"
-                    >
-                      <Maximize2 className="w-3.5 h-3.5" />
-                      <span>全画面で開く</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  className={`border border-stone-200 rounded-3xl overflow-y-auto overflow-x-hidden pinch-zoom-surface shadow-xs bg-stone-50 ${
-                    isMobileModal ? 'max-h-[65dvh] min-h-[280px]' : 'max-h-[700px] min-h-[360px]'
-                  }`}
-                >
-                  <PdfCanvasViewer
-                    source={activePdfSource}
-                    title={selectedMaterial.title}
-                    blobUrl={pdfBlobUrl}
-                    fitContainer
-                  />
-                </div>
-              </div>
-            ) : imgError ? (
-              /* Image Load Error Fallback */
-              <div className="p-8 sm:p-12 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-3">
-                <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
-                  <AlertTriangle className="w-6 h-6" />
-                </div>
-                <h4 className="text-sm font-black text-slate-800">
-                  プレビュー画像を表示できませんでした
-                </h4>
-                <p className="text-xs text-stone-500 max-w-md mx-auto">
-                  ファイルがPDF形式であるか、直接表示できない画像形式（HEIC等）の可能性があります。ダウンロードするか要点テキストをご確認ください。
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                  {resolvedSelectedMaterial?.imageUrl && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        downloadUrlAsFile(resolvedSelectedMaterial.imageUrl!, selectedMaterial.title)
-                      }
-                      className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black shadow-xs cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>ファイルを保存</span>
-                    </button>
-                  )}
-                  <button
-                    onClick={() => setViewMode('text')}
-                    className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-stone-100 border border-stone-300 text-slate-800 text-xs font-black shadow-xs cursor-pointer"
-                  >
-                    <span>要点・解説を見る</span>
-                  </button>
-                </div>
-              </div>
-            ) : resolvedSelectedMaterial?.imageUrl ? (
-              /* Image View (Supports mobile 2-finger pinch-zoom & smooth panning) */
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-stone-500 px-1">
-                  <span className="inline-flex items-center gap-1 text-[#1c603a]">
-                    <ZoomIn className="w-3.5 h-3.5" />
-                    <span>スマホでは指2本（ピンチアウト）で拡大・移動できます</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setIsFullscreenPreview(true)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[#1c603a] font-black shrink-0 cursor-pointer"
-                  >
-                    <Maximize2 className="w-3 h-3" />
-                    <span>全画面で拡大</span>
-                  </button>
-                </div>
-                <div className="border border-stone-200 rounded-3xl overflow-auto pinch-zoom-surface bg-slate-900 shadow-inner p-2 sm:p-4 text-center min-h-[300px] flex items-center justify-center">
-                  <img
-                    src={resolvedSelectedMaterial.imageUrl}
-                    alt={selectedMaterial.title}
-                    onClick={() => setIsFullscreenPreview(true)}
-                    onError={() => setImgError(true)}
-                    title="タップまたはクリックで全画面表示"
-                    className="max-h-[580px] w-auto max-w-full mx-auto object-contain rounded-2xl shadow-md bg-white touch-auto cursor-zoom-in"
-                  />
-                </div>
-              </div>
-            ) : (
-              /* Empty Placeholder */
-              <div className="p-12 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-2">
-                <BookOpen className="w-10 h-10 text-stone-400 mx-auto" />
-                <p className="text-sm font-black text-slate-800">画像プレビューがありません</p>
-                <p className="text-xs text-stone-500">{selectedMaterial.contentPreview}</p>
-              </div>
-            )}
+            <div className="rounded-2xl overflow-hidden border border-stone-200 bg-stone-50 shadow-inner">
+              <iframe
+                key={selectedMaterial.id}
+                src={selectedMaterial.previewUrl}
+                title={selectedMaterial.title}
+                className="w-full h-[75vh] min-h-[480px] border-0 bg-stone-50"
+                allow="autoplay"
+              />
+            </div>
           </div>
         ) : (
-          /* Digital Summary Sections View */
-          <div className="space-y-4">
-            <h3 className="text-base font-black text-slate-900">{selectedMaterial.title}</h3>
-            <p className="text-xs text-stone-700 bg-[#fdfbf7] p-3.5 rounded-2xl border border-stone-200 font-medium leading-relaxed">
-              {selectedMaterial.description}
-            </p>
-
-            {selectedMaterial.documentSections?.map((sec, idx) => (
-              <div
-                key={idx}
-                className="border border-stone-200 rounded-3xl p-4 sm:p-5 bg-white space-y-3"
+          <div className="p-10 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-3">
+            <BookOpen className="w-10 h-10 text-stone-400 mx-auto" />
+            <p className="text-sm font-black text-slate-800">プレビューURLが取得できませんでした</p>
+            {selectedMaterial.viewUrl && (
+              <a
+                href={selectedMaterial.viewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-[#1c603a] text-white text-xs font-black"
               >
-                <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#1c603a]" />
-                  <span>{sec.title}</span>
-                </h4>
-                <p className="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed font-medium">
-                  {sec.content}
-                </p>
-                {sec.formula && (
-                  <div className="p-3.5 bg-amber-50/80 border border-amber-200 rounded-2xl text-xs font-mono font-black text-amber-900 overflow-x-auto">
-                    {sec.formula}
-                  </div>
-                )}
-                {sec.keyPoints && (
-                  <div className="space-y-2 pt-2 border-t border-stone-100">
-                    <span className="block text-[10px] font-black text-stone-400 uppercase tracking-tight">
-                      ▽ セルフチェック項目
-                    </span>
-                    {sec.keyPoints.map((kp, kIdx) => (
-                      <label
-                        key={kIdx}
-                        className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer hover:text-slate-900 font-medium"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={!!checkedPoints[`${selectedMaterial.id}-${idx}-${kIdx}`]}
-                          onChange={() => toggleCheck(`${selectedMaterial.id}-${idx}-${kIdx}`)}
-                          className="mt-0.5 rounded text-[#1c603a] focus:ring-[#1c603a]"
-                        />
-                        <span>{kp}</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Googleドライブで開く / 保存</span>
+              </a>
+            )}
           </div>
         )}
       </div>
@@ -680,26 +299,51 @@ export const MaterialShareView: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* 1. Header, Search, Sort & Subject Filter */}
+      {/* 1. Header, Search, Sort & Fixed Subject Filter */}
       <div className="bg-white rounded-3xl p-5 sm:p-7 border border-stone-200/90 shadow-xs space-y-4">
-        {/* Cloud Sync Error Alert Banner */}
-        {cloudSyncError && (
+        {/* GAS URL Setup Notice (Shown only when placeholder URL is not yet replaced) */}
+        {!isApiConfigured && (
+          <div className="p-3.5 sm:p-4 bg-amber-50 border border-amber-300 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-amber-900">
+            <div className="flex items-start sm:items-center gap-2.5 font-bold">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+              <div>
+                <span className="font-black">【Googleドライブ連携設定が必要です】</span>
+                <span className="ml-1 font-medium text-amber-800">
+                  環境変数 <code className="font-mono bg-amber-100 px-1 rounded">VITE_MATERIALS_GAS_URL</code> または{' '}
+                  <code className="font-mono bg-amber-100 px-1 rounded">MATERIALS_GAS_API_URL</code> にGASのウェブアプリURLを設定すると自動同期されます。
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Fetch Error Banner */}
+        {fetchError && (
           <div className="p-3.5 sm:p-4 bg-rose-50 border-2 border-rose-300 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-rose-900 animate-fadeIn">
             <div className="flex items-start sm:items-center gap-2.5 font-bold">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5 sm:mt-0" />
               <div>
-                <span className="font-black text-rose-900">【Firestore同期エラー】</span>
-                <span className="text-rose-800 ml-1 font-medium">{cloudSyncError}</span>
+                <span className="font-black text-rose-900">【同期エラー】</span>
+                <span className="text-rose-800 ml-1 font-medium">{fetchError}</span>
               </div>
             </div>
             <button
-              onClick={handleManualSync}
-              disabled={isRetryingSync}
+              type="button"
+              onClick={() => fetchDriveMaterials(true)}
+              disabled={isLoading}
               className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-xs disabled:opacity-50"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRetryingSync ? 'animate-spin' : ''}`} />
-              <span>データを再同期</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>🔄 最新に更新</span>
             </button>
+          </div>
+        )}
+
+        {/* Refresh Success Toast */}
+        {refreshSuccessNotice && !fetchError && (
+          <div className="p-3 bg-[#f4f8f5] border border-[#1c603a]/30 rounded-2xl flex items-center gap-2 text-xs font-black text-[#1c603a] animate-fadeIn">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>Googleドライブの「教材共有」フォルダと同期しました（{driveMaterials.length}件）</span>
           </div>
         )}
 
@@ -707,26 +351,28 @@ export const MaterialShareView: React.FC = () => {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-stone-100">
           <div>
             <div className="text-[10px] font-black text-[#1c603a] uppercase tracking-wider mb-0.5">
-              ◎ 1-8 SITE ARCHIVE
+              ◎ 1-8 SITE ARCHIVE · GOOGLE DRIVE SYNC
             </div>
-            <h2 className="text-lg font-black text-slate-900">定期テスト問題用紙 ＆ 教材ビューア</h2>
+            <h2 className="text-lg font-black text-slate-900">定期テスト問題用紙 ＆ 教材共有</h2>
             <p className="text-xs text-stone-500 mt-0.5 font-medium">
-              どの端末から投稿しても全校生徒・全端末で共有されます（リアルタイム同期）。
+              Googleドライブ「教材共有」フォルダ内のPDF・画像・プリントと自動連携しています。
             </p>
           </div>
 
           <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
             <button
-              onClick={handleManualSync}
-              disabled={isRetryingSync}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
-              title="クラウドから最新データを取得"
+              type="button"
+              onClick={() => fetchDriveMaterials(true)}
+              disabled={isLoading}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-800 text-xs font-black transition-all cursor-pointer border border-stone-200 disabled:opacity-60"
+              title="Googleドライブから最新の一覧を取得"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRetryingSync ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">再同期</span>
+              <RefreshCw className={`w-3.5 h-3.5 text-[#1c603a] ${isLoading ? 'animate-spin' : ''}`} />
+              <span>🔄 最新に更新</span>
             </button>
 
             <button
+              type="button"
               onClick={() => setCurrentTab('edit')}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
               title="小テストや定期テストの編集"
@@ -735,32 +381,30 @@ export const MaterialShareView: React.FC = () => {
             </button>
 
             <button
-              onClick={() => {
-                setUploadError(null);
-                setIsUploadOpen(true);
-              }}
+              type="button"
+              onClick={() => setIsAddGuideOpen(true)}
               className="flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black shadow-xs transition-all cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              <span>テスト用紙・画像を追加</span>
+              <span>教材を追加</span>
             </button>
           </div>
         </div>
 
         {/* Search & Sort Controls Row */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-1">
-          {/* Search Bar */}
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-stone-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="教材タイトル・教科・投稿者名で検索..."
+              placeholder="教材タイトル・ファイル名・教科名で検索..."
               className="w-full pl-9 pr-8 py-2.5 text-xs rounded-2xl bg-[#fdfbf7] border border-stone-200 focus:bg-white focus:border-[#1c603a] font-medium placeholder-stone-400 outline-none transition-all shadow-2xs"
             />
             {searchQuery && (
               <button
+                type="button"
                 onClick={() => setSearchQuery('')}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-slate-700 p-1 rounded-full cursor-pointer"
                 title="検索ワードをクリア"
@@ -770,7 +414,6 @@ export const MaterialShareView: React.FC = () => {
             )}
           </div>
 
-          {/* Sort Order Selector */}
           <div className="flex items-center gap-1.5 px-3 py-2 bg-[#fdfbf7] border border-stone-200 rounded-2xl shadow-2xs shrink-0 self-end sm:self-auto">
             <ArrowUpDown className="w-3.5 h-3.5 text-stone-500" />
             <span className="text-[11px] font-bold text-stone-500">並び順:</span>
@@ -779,56 +422,73 @@ export const MaterialShareView: React.FC = () => {
               onChange={(e) => setSortOrder(e.target.value as 'newest' | 'oldest')}
               className="bg-transparent text-xs font-black text-slate-800 outline-none cursor-pointer pr-1"
             >
-              <option value="newest">新しい順 (最新)</option>
-              <option value="oldest">古い順</option>
+              <option value="newest">更新が新しい順</option>
+              <option value="oldest">更新が古い順</option>
             </select>
           </div>
         </div>
 
-        {/* Subject Filter Pills */}
+        {/* Fixed Order Subject Tabs (Always Display All Tabs) */}
         <div>
           <div className="flex items-center justify-between mb-1.5">
             <span className="text-[11px] font-black text-stone-400">▽ 科目を選ぶ</span>
-            <span className="text-xs font-bold text-stone-500">
+            <span className="text-xs font-bold text-stone-500 tabular-nums">
               {filteredMaterials.length}件の教材
               {searchQuery && ' (絞り込み中)'}
             </span>
           </div>
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-            {subjectsConfig.map((sub) => (
-              <button
-                key={sub.key}
-                onClick={() => setActiveSubject(sub.key)}
-                className={`px-3.5 py-1.5 text-xs font-black rounded-2xl transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                  activeSubject === sub.key
-                    ? 'bg-[#1c603a] text-white shadow-xs'
-                    : 'bg-[#fdfbf7] hover:bg-stone-100 text-slate-700 border border-stone-200'
-                }`}
-              >
-                {sub.label}
-              </button>
-            ))}
+            {MATERIAL_SUBJECT_TABS.map((subjectLabel) => {
+              const isSelected = activeSubject === subjectLabel;
+              return (
+                <button
+                  key={subjectLabel}
+                  type="button"
+                  onClick={() => setActiveSubject(subjectLabel)}
+                  className={`px-3.5 py-1.5 text-xs font-black rounded-2xl transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#1c603a] text-white shadow-xs'
+                      : 'bg-[#fdfbf7] hover:bg-stone-100 text-slate-700 border border-stone-200'
+                  }`}
+                >
+                  {subjectLabel}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
 
-      {/* 2. Main Content Grid */}
-      {filteredMaterials.length === 0 ? (
+      {/* 2. Main Content Area */}
+      {isLoading && !hasLoadedOnce ? (
+        <div className="bg-white rounded-3xl p-12 text-center border border-stone-200 space-y-3">
+          <Loader2 className="w-10 h-10 text-[#1c603a] animate-spin mx-auto" />
+          <h3 className="text-base font-black text-slate-800">
+            Googleドライブから教材一覧を読み込み中...
+          </h3>
+          <p className="text-xs text-stone-500">
+            「教材共有」フォルダ内のファイルを取得しています。しばらくお待ちください。
+          </p>
+        </div>
+      ) : filteredMaterials.length === 0 ? (
         <div className="bg-white rounded-3xl p-12 text-center border border-stone-200 space-y-3">
           <BookOpen className="w-12 h-12 text-stone-300 mx-auto" />
           <h3 className="text-base font-black text-slate-800">
             {searchQuery
               ? `「${searchQuery}」に一致する教材が見つかりませんでした`
-              : '登録されている問題用紙・教材がありません'}
+              : activeSubject === 'すべて'
+              ? 'Googleドライブに教材がまだありません'
+              : `「${activeSubject}」の教材はまだありません`}
           </h3>
-          <p className="text-xs text-stone-500 max-w-sm mx-auto">
+          <p className="text-xs text-stone-500 max-w-md mx-auto">
             {searchQuery
-              ? '検索条件を変更するか、右上の「テスト用紙・画像を追加」から新しく追加してください。'
-              : '「テスト用紙・画像を追加」ボタンから過去のテスト問題用紙や解説プリントを追加してください。'}
+              ? '検索条件や選択中の教科タブを変更するか、新しい教材をGoogleドライブへ追加してください。'
+              : '「教材を追加」ボタンから対象教科のGoogleドライブフォルダを開き、ファイルをアップロードしてください。'}
           </p>
-          <div className="flex items-center justify-center gap-2 pt-2">
+          <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">
             {searchQuery && (
               <button
+                type="button"
                 onClick={() => setSearchQuery('')}
                 className="px-4 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black cursor-pointer border border-stone-200"
               >
@@ -836,44 +496,46 @@ export const MaterialShareView: React.FC = () => {
               </button>
             )}
             <button
-              onClick={() => {
-                setUploadError(null);
-                setIsUploadOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-[#1c603a] text-white text-xs font-black shadow-xs cursor-pointer"
+              type="button"
+              onClick={() => fetchDriveMaterials(true)}
+              disabled={isLoading}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-800 text-xs font-black cursor-pointer border border-stone-200"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>🔄 最新に更新</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsAddGuideOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black shadow-xs cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              <span>テスト用紙を追加する</span>
+              <span>教材を追加</span>
             </button>
           </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Column: Material Cards List (Full width on mobile, left 4/12 on desktop) */}
+          {/* Left Column: Material Cards List */}
           <div className="lg:col-span-4 space-y-3">
             <div className="flex items-center justify-between text-xs text-stone-500 px-1 font-black">
               <span>◎ 問題用紙・教材一覧</span>
               <span className="lg:hidden text-[11px] text-[#1c603a] font-bold">
                 ※ タップしてプレビューを表示
               </span>
-              <span className="hidden lg:inline">{filteredMaterials.length}件</span>
+              <span className="hidden lg:inline tabular-nums">{filteredMaterials.length}件</span>
             </div>
 
             <div className="space-y-2.5">
               {filteredMaterials.map((mat) => {
                 const isSelected = selectedMaterial?.id === mat.id;
-                const typeIcon =
-                  mat.fileType === 'pdf' ? (
-                    <FileText className="w-4 h-4 text-rose-500" />
-                  ) : mat.fileType === 'image' ? (
-                    <ImageIcon className="w-4 h-4 text-sky-500" />
-                  ) : (
-                    <FileCode className="w-4 h-4 text-emerald-500" />
-                  );
+                const isNew = isItemUnseenNew({ createdAt: mat.updatedAt }, initialLastSeenRef.current);
+                const updatedLabel = formatDriveUpdatedAt(mat.updatedAt);
 
                 return (
                   <button
                     key={mat.id}
+                    type="button"
                     onClick={() => handleCardClick(mat.id)}
                     className={`w-full text-left p-3.5 sm:p-4 rounded-2xl border transition-all cursor-pointer flex items-center justify-between gap-3.5 group ${
                       isSelected
@@ -882,31 +544,16 @@ export const MaterialShareView: React.FC = () => {
                     }`}
                   >
                     <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                      {/* Left Thumbnail / Icon badge */}
-                      <div className="w-12 h-12 rounded-2xl bg-stone-100 border border-stone-200 overflow-hidden flex items-center justify-center shrink-0">
-                        {mat.fileType !== 'pdf' &&
-                        mat.imageUrl &&
-                        !mat.imageUrl.startsWith('data:application/pdf') &&
-                        !mat.imageUrl.toLowerCase().endsWith('.pdf') ? (
-                          <img
-                            src={mat.imageUrl}
-                            alt={mat.title}
-                            className="w-full h-full object-cover"
-                            onError={(e) => {
-                              (e.currentTarget as HTMLElement).style.display = 'none';
-                            }}
-                          />
-                        ) : (
-                          typeIcon
-                        )}
+                      <div className="w-12 h-12 rounded-2xl bg-stone-100 border border-stone-200 flex items-center justify-center shrink-0">
+                        {renderFileBadgeIcon(mat)}
                       </div>
 
                       <div className="flex-1 min-w-0">
-                        <div className="text-[11px] font-black text-stone-400 uppercase tracking-tight flex items-center gap-1.5 flex-wrap">
-                          <span>{mat.fileType.toUpperCase()}</span>
+                        <div className="text-[11px] font-black text-stone-400 uppercase tracking-tight flex items-center gap-1.5 flex-wrap tabular-nums">
+                          <span>{renderFileTypeLabel(mat)}</span>
                           <span aria-hidden="true">·</span>
-                          <span>{mat.fileSize}</span>
-                          {isItemUnseenNew(mat, initialLastSeenRef.current) && (
+                          <span>{formatDriveSizeMB(mat.sizeMB)}</span>
+                          {isNew && (
                             <span className="px-1.5 py-0.5 rounded-md bg-rose-500 text-white text-[9px] font-black tracking-normal">
                               NEW
                             </span>
@@ -918,25 +565,19 @@ export const MaterialShareView: React.FC = () => {
                         </h3>
 
                         <div className="text-[11px] text-[#1c603a] font-black flex items-center gap-1 mt-0.5 flex-wrap">
-                          <span>◎ {subjectsConfig.find((s) => s.key === mat.subject)?.label}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-stone-500 font-bold truncate flex items-center gap-1">
-                            {(mat.authorStudentNumber &&
-                              students.find((s) => s.attendanceNumber === mat.authorStudentNumber)?.nickname) ||
-                              mat.authorNickname}
-                            {((mat.authorStudentNumber && mat.authorStudentNumber >= 100) ||
-                              students.find((s) => s.attendanceNumber === mat.authorStudentNumber)?.role ===
-                                'teacher') && (
-                              <span className="px-1.5 py-0.2 rounded-md bg-amber-100 text-amber-800 text-[9px] font-black border border-amber-300">
-                                先生
+                          <span>◎ {mat.subject}</span>
+                          {updatedLabel && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-stone-500 font-bold truncate tabular-nums">
+                                {updatedLabel}
                               </span>
-                            )}
-                          </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
 
-                    {/* Mobile Chevron Arrow */}
                     <div className="lg:hidden shrink-0 flex items-center text-stone-400 group-hover:text-[#1c603a] transition-colors">
                       <ChevronRight className="w-5 h-5" />
                     </div>
@@ -946,7 +587,7 @@ export const MaterialShareView: React.FC = () => {
             </div>
           </div>
 
-          {/* Right Column: Desktop Permanent Preview (HIDDEN ON MOBILE, VISIBLE ON LG+) */}
+          {/* Right Column: Desktop Permanent Preview */}
           <div className="hidden lg:block lg:col-span-8">
             <div className="bg-white rounded-3xl p-5 sm:p-7 border border-stone-200/90 shadow-xs transition-all">
               {selectedMaterial ? (
@@ -961,25 +602,25 @@ export const MaterialShareView: React.FC = () => {
         </div>
       )}
 
-      {/* 3. Mobile Slide-Up Modal Sheet (ONLY ON SCREENS < LG) */}
+      {/* 3. Mobile Slide-Up Detail Modal Sheet */}
       {isMobileDetailOpen && selectedMaterial && (
         <div
           className="lg:hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex flex-col justify-end animate-fadeIn"
           onClick={() => setIsMobileDetailOpen(false)}
         >
           <div
-            className="bg-white rounded-t-3xl max-h-[90vh] w-full flex flex-col shadow-2xl border-t border-stone-200 animate-slideUp overflow-hidden"
+            className="bg-white rounded-t-3xl max-h-[92vh] w-full flex flex-col shadow-2xl border-t border-stone-200 animate-slideUp overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Modal Sheet Drag Handle & Header */}
             <div className="pt-2.5 pb-2 px-5 border-b border-stone-100 bg-[#fdfbf7] flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Eye className="w-4 h-4 text-[#1c603a]" />
                 <span className="text-xs font-black text-slate-900">
-                  {subjectsConfig.find((s) => s.key === selectedMaterial.subject)?.label} · 教材詳細
+                  {selectedMaterial.subject} · 教材詳細
                 </span>
               </div>
               <button
+                type="button"
                 onClick={() => setIsMobileDetailOpen(false)}
                 className="p-1.5 rounded-full bg-stone-200/80 hover:bg-stone-300 text-slate-700 transition-all cursor-pointer flex items-center gap-1 text-xs font-black"
                 aria-label="プレビューを閉じる"
@@ -989,13 +630,12 @@ export const MaterialShareView: React.FC = () => {
               </button>
             </div>
 
-            {/* Scrollable Preview Body (Supports Pinch-Zoom & Panning) */}
-            <div className="p-4 sm:p-6 overflow-auto pinch-zoom-surface flex-1 space-y-4">
+            <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-4">
               {renderPreviewContent(true)}
 
-              {/* Bottom Quick Close Button */}
-              <div className="pt-4 pb-2 border-t border-stone-100">
+              <div className="pt-2 pb-2 border-t border-stone-100">
                 <button
+                  type="button"
                   onClick={() => setIsMobileDetailOpen(false)}
                   className="w-full py-3 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-800 text-xs font-black flex items-center justify-center gap-2 transition-all cursor-pointer"
                 >
@@ -1008,182 +648,190 @@ export const MaterialShareView: React.FC = () => {
         </div>
       )}
 
-      {/* 4. Upload Modal */}
-      {isUploadOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full border border-stone-300 shadow-2xl space-y-5 animate-fadeIn max-h-[90vh] overflow-y-auto">
+      {/* 4. Google Drive Folder Guide Modal ("＋ 教材を追加") */}
+      {isAddGuideOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setIsAddGuideOpen(false)}
+        >
+          <div
+            className="bg-white rounded-3xl p-6 sm:p-8 max-w-xl w-full border border-stone-300 shadow-2xl space-y-5 animate-fadeIn max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between pb-3 border-b border-stone-100">
               <h3 className="text-base font-black text-slate-900 flex items-center gap-2">
-                <Upload className="w-5 h-5 text-[#1c603a]" />
-                <span>問題用紙・教材の追加アップロード</span>
+                <FolderOpen className="w-5 h-5 text-[#1c603a]" />
+                <span>Googleドライブに教材を追加</span>
               </h3>
               <button
-                onClick={() => setIsUploadOpen(false)}
-                className="p-1 rounded-full text-stone-400 hover:text-slate-800 cursor-pointer"
+                type="button"
+                onClick={() => setIsAddGuideOpen(false)}
+                className="p-1.5 rounded-full text-stone-400 hover:text-slate-800 hover:bg-stone-100 cursor-pointer"
+                aria-label="モーダルを閉じる"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {uploadSuccess ? (
-              <div className="p-6 text-center text-emerald-800 bg-[#f4f8f5] rounded-3xl border border-[#1c603a] font-black text-sm space-y-2">
-                <Check className="w-8 h-8 text-[#1c603a] mx-auto" />
-                <div>追加が完了しました！データを自動保存しました。</div>
-              </div>
-            ) : (
-              <form onSubmit={handleUploadSubmit} className="space-y-4">
-                {uploadError && (
-                  <div className="p-3.5 bg-rose-50 border border-rose-300 rounded-2xl flex items-start gap-2.5 text-xs text-rose-800 animate-fadeIn">
-                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                    <div className="space-y-0.5">
-                      <div className="font-black text-rose-900">教材の保存・共有に失敗しました</div>
-                      <div className="font-medium text-rose-700 break-words">{uploadError}</div>
-                    </div>
-                  </div>
-                )}
-
-                <div>
-                  <label className="block text-xs font-black text-slate-700 mb-1.5">タイトル</label>
-                  <input
-                    type="text"
-                    placeholder="例: 【数学】二次関数の動く区間・最大最小プリント"
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                    className="w-full text-xs border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] focus:bg-white font-bold focus:border-[#1c603a] focus:outline-none"
-                    required
-                  />
+            {/* Guidance Message */}
+            <div className="p-4 rounded-2xl bg-[#f4f8f5] border border-[#1c603a]/25 space-y-2">
+              <p className="text-xs sm:text-sm font-black text-slate-900 leading-relaxed">
+                アップロードしたい教科のGoogleドライブフォルダにファイルを入れるだけで、自動的にこのサイトへ反映されます
+              </p>
+              <p className="text-[11px] font-bold text-stone-600">
+                1MB以上のPDFや高画質画像もそのままGoogleドライブへ保存でき、追加後は下の「🔄 一覧を更新する」ボタンで即反映できます。
+              </p>
+              {rootFolderUrl && (
+                <div className="pt-1">
+                  <a
+                    href={rootFolderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-black text-[#1c603a] hover:underline"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>「教材共有」親フォルダをGoogleドライブで開く</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
                 </div>
+              )}
+            </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-black text-slate-700 mb-1.5">教科</label>
-                    <select
-                      value={newSubject}
-                      onChange={(e) => setNewSubject(e.target.value as MaterialSubject)}
-                      className="w-full text-xs border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] font-black focus:border-[#1c603a] focus:outline-none cursor-pointer"
-                    >
-                      {allSubjects.map((s) => (
-                        <option key={s.key} value={s.key}>
-                          {s.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+            {/* Direct Links to Subject Folders in Specified Order */}
+            <div className="space-y-2">
+              <span className="block text-[11px] font-black text-stone-500">
+                ▽ 教科別 Googleドライブフォルダ（タップで直接開きます）
+              </span>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                {MATERIAL_FOLDER_SUBJECTS.map((subjectName) => {
+                  const { url, isDirectSubfolder } = resolveSubjectFolderLink(
+                    subjectName,
+                    driveFolders,
+                    rootFolderUrl
+                  );
 
-                  <div>
-                    <label className="block text-xs font-black text-slate-700 mb-1.5">形式</label>
-                    <select
-                      value={newType}
-                      onChange={(e) => setNewType(e.target.value as 'pdf' | 'image' | 'summary')}
-                      className="w-full text-xs border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] font-black focus:border-[#1c603a] focus:outline-none cursor-pointer"
-                    >
-                      <option value="image">画像 (JPG/PNG)</option>
-                      <option value="pdf">PDF文書</option>
-                      <option value="summary">まとめテキスト</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-black text-slate-700 mb-1.5">説明・概要</label>
-                  <textarea
-                    rows={2}
-                    placeholder="教材や問題用紙の概要を簡単に記入してください"
-                    value={newDesc}
-                    onChange={(e) => setNewDesc(e.target.value)}
-                    className="w-full text-xs border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] focus:bg-white font-medium focus:border-[#1c603a] focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-black text-slate-700 mb-1.5">
-                    問題用紙・ファイル画像の選択（JPG, PNG, PDF / 最大5MB）
-                  </label>
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp,application/pdf"
-                    onChange={handleFileChange}
-                    className="w-full text-xs border border-stone-300 rounded-2xl p-2.5 bg-[#fdfbf7] font-bold cursor-pointer"
-                  />
-                  <p className="text-[10px] text-stone-500 font-bold mt-1">
-                    ※画像は自動で軽量化（最大1600px・JPEG圧縮）され、1MB以上のPDFもFirestore分割保存で最大5MBまで登録できます。
-                  </p>
-                  {uploadedFilePreview && (
-                    <div className="mt-2 p-3 bg-stone-100 rounded-2xl text-center border border-stone-200">
-                      {newType === 'pdf' ? (
-                        <div className="flex items-center justify-center gap-2 text-xs font-black text-rose-600 py-2">
-                          <FileText className="w-5 h-5" />
-                          <span>
-                            PDF選択済み: {uploadedFileName || 'ドキュメント.pdf'} ({uploadedFileSize})
-                          </span>
+                  if (!url) {
+                    return (
+                      <div
+                        key={subjectName}
+                        className="p-3 rounded-2xl border border-stone-200 bg-stone-50 text-stone-400 flex items-center justify-between gap-2 opacity-70"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FolderOpen className="w-4 h-4 shrink-0" />
+                          <span className="text-xs font-black truncate">{subjectName}</span>
                         </div>
-                      ) : (
-                        <img
-                          src={uploadedFilePreview}
-                          alt="Preview"
-                          className="max-h-32 mx-auto rounded-xl object-contain"
-                        />
-                      )}
-                      <span className="text-[10px] text-[#1c603a] font-black block mt-1">
-                        ◎ ファイルを認識しました（登録時にFirestoreへ分割保存されます）
-                      </span>
-                    </div>
-                  )}
-                </div>
+                        <span className="text-[10px] font-bold shrink-0">未接続</span>
+                      </div>
+                    );
+                  }
 
-                <div>
-                  <label className="block text-xs font-black text-slate-700 mb-1.5">
-                    解説・ポイント本文
-                  </label>
-                  <textarea
-                    rows={3}
-                    placeholder="解き方の重要公式や注意点を入力してください"
-                    value={newContent}
-                    onChange={(e) => setNewContent(e.target.value)}
-                    className="w-full text-xs border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] focus:bg-white font-medium focus:border-[#1c603a] focus:outline-none"
-                  />
-                </div>
+                  return (
+                    <a
+                      key={subjectName}
+                      href={url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="p-3 rounded-2xl border border-stone-200 bg-[#fdfbf7] hover:bg-[#f4f8f5] hover:border-[#1c603a] transition-all flex items-center justify-between gap-2 group shadow-2xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-7 h-7 rounded-xl bg-emerald-50 border border-emerald-200 text-[#1c603a] flex items-center justify-center shrink-0">
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-black text-slate-900 group-hover:text-[#1c603a] truncate">
+                            {subjectName}
+                          </div>
+                          <div className="text-[10px] font-bold text-stone-400 truncate">
+                            {isDirectSubfolder ? '教科フォルダ' : '親フォルダへ'}
+                          </div>
+                        </div>
+                      </div>
+                      <ExternalLink className="w-3.5 h-3.5 text-stone-400 group-hover:text-[#1c603a] shrink-0" />
+                    </a>
+                  );
+                })}
+              </div>
+            </div>
 
-                <div>
-                  <label className="block text-xs font-black text-slate-700 mb-1.5">
-                    重要公式（任意）
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="例: y = a(x - p)^2 + q"
-                    value={newFormula}
-                    onChange={(e) => setNewFormula(e.target.value)}
-                    className="w-full text-xs border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] focus:bg-white font-mono font-bold focus:border-[#1c603a] focus:outline-none"
-                  />
-                </div>
+            {/* Modal Footer with Instant Refresh Button */}
+            <div className="pt-3 border-t border-stone-100 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsAddGuideOpen(false)}
+                className="px-4 py-2.5 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black cursor-pointer text-center"
+              >
+                閉じる
+              </button>
 
-                <div className="pt-2 flex items-center justify-end gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setIsUploadOpen(false)}
-                    className="px-4 py-2.5 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black cursor-pointer"
-                  >
-                    キャンセル
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isSaving}
-                    className="px-5 py-2.5 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black shadow-xs transition-all cursor-pointer disabled:opacity-50"
-                  >
-                    {isSaving ? '保存・同期中...' : '登録して共有する'}
-                  </button>
-                </div>
-              </form>
-            )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await fetchDriveMaterials(true);
+                  setIsAddGuideOpen(false);
+                }}
+                disabled={isLoading}
+                className="px-5 py-2.5 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                <span>🔄 一覧を更新する</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
-      {/* 5. In-App Fullscreen Material Modal (Works on Mobile & Desktop, supports Base64/Blob/Chunked PDF & Pinch-Zoom) */}
-      <FullscreenMaterialModal
-        isOpen={isFullscreenPreview}
-        onClose={() => setIsFullscreenPreview(false)}
-        material={resolvedSelectedMaterial}
-      />
+
+      {/* 5. Fullscreen Google Drive Iframe Modal */}
+      {isFullscreenPreview && selectedMaterial && (
+        <div
+          className="fixed inset-0 z-[9999] bg-black/95 flex flex-col animate-fadeIn"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${selectedMaterial.title} 全画面プレビュー`}
+        >
+          <div className="shrink-0 bg-neutral-950/95 border-b border-white/15 px-4 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm sm:text-base font-black text-white truncate">
+                {selectedMaterial.title}
+              </h3>
+              <div className="text-[11px] font-semibold text-stone-400 flex items-center gap-1.5">
+                <span>{selectedMaterial.subject}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatDriveSizeMB(selectedMaterial.sizeMB)}</span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {selectedMaterial.viewUrl && (
+                <a
+                  href={selectedMaterial.viewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3.5 py-2 rounded-xl bg-[#1c603a] hover:bg-[#237748] text-white text-xs font-black flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Googleドライブで開く / 保存</span>
+                  <span className="sm:hidden">開く / 保存</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsFullscreenPreview(false)}
+                className="px-4 py-2 rounded-xl bg-white hover:bg-stone-200 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+                <span>閉じる</span>
+              </button>
+            </div>
+          </div>
+          <div className="flex-1 min-h-0 p-2 sm:p-4">
+            <iframe
+              src={selectedMaterial.previewUrl}
+              title={selectedMaterial.title}
+              className="w-full h-full rounded-2xl border border-white/10 bg-stone-50"
+              allow="autoplay"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

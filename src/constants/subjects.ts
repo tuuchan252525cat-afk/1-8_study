@@ -35,11 +35,7 @@ export const SUBJECT_MAP: Record<string, string> = {
   other: 'その他',
 };
 
-export const FIXED_SUBJECT_MAX_SCORES: Record<string, number> = {
-  japanese: 200,
-  math: 200,
-  english: 200,
-};
+export const FIXED_SUBJECT_MAX_SCORES: Record<string, number> = {};
 
 export function getFixedMaxScore(key: string): number | undefined {
   return FIXED_SUBJECT_MAX_SCORES[key];

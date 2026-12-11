@@ -248,3 +248,27 @@ export interface ForumPost {
   };
   comments: ForumComment[];
 }
+
+export interface DriveFolder {
+  name: string;
+  url: string;
+}
+
+export interface DriveMaterial {
+  id: string;
+  title: string;
+  fileName: string;
+  subject: string;
+  mimeType: string;
+  sizeMB: number | string | null;
+  updatedAt: string;
+  previewUrl: string;
+  viewUrl: string;
+}
+
+export interface DriveMaterialsResponse {
+  rootFolderUrl: string;
+  folders: DriveFolder[];
+  materials: DriveMaterial[];
+}
+

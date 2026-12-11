@@ -30,20 +30,51 @@ app.use((req, res, next) => {
 // AI Test Analysis & Predicted Quiz Generator Endpoint
 app.post('/api/ai/analyze-test', async (req, res) => {
   try {
-    const { fileUrl, fileData, mimeType, textPrompt } = req.body;
+    const {
+      fileUrl,
+      fileData,
+      mimeType,
+      textPrompt,
+      driveFileId,
+      fileTitle,
+      fileName,
+      subject: requestedSubject,
+    } = req.body;
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       console.warn('GEMINI_API_KEY is not set. Returning smart sample response.');
+      const combinedHint = `${requestedSubject || ''} ${fileTitle || ''} ${fileName || ''} ${textPrompt || ''}`;
+      const inferredSubject =
+        (requestedSubject && requestedSubject !== 'その他' ? requestedSubject : '') ||
+        (combinedHint.includes('英語')
+          ? '英語'
+          : combinedHint.includes('国語')
+          ? '国語'
+          : combinedHint.includes('化学')
+          ? '化学'
+          : combinedHint.includes('物理')
+          ? '物理'
+          : combinedHint.includes('生物')
+          ? '生物'
+          : combinedHint.includes('地理')
+          ? '地理'
+          : combinedHint.includes('歴史')
+          ? '歴史'
+          : '数学');
+      const inferredUnit =
+        fileTitle?.trim() ||
+        (combinedHint.includes('二次関数') ? '二次関数とグラフ' : '定期考査・重点突破テーマ');
+
       return res.json({
         analysis: {
-          subject: textPrompt?.includes('英語') ? '英語' : textPrompt?.includes('国語') ? '国語' : '数学',
-          unit: textPrompt?.includes('二次関数') ? '二次関数とグラフ' : '定期考査・重点突破テーマ',
-          keywords: ['頂点の座標', '最大値・最小値', '判別式', '軸の平行移動', '標準形変形'],
+          subject: inferredSubject,
+          unit: inferredUnit,
+          keywords: ['基本定義と公式', '頻出計算パターン', '記述の根拠明示', 'ケアレスミス防止', '時間配分'],
           trends: [
-            'グラフの平行移動と軸の決定に関する標準問題が毎年必ず出題されています',
-            '文字係数を含む最大値・最小値のケース分け（定義域の端点吟味）が差のつく解法です',
-            '計算過程での記号ミスに注意し、グラフの概形を描いて確認することが高得点へのカギです'
+            `「${inferredUnit}」の標準問題と典型解法の正確な定着が合否を分けます`,
+            '条件設定の読み取りと途中過程の記述が差のつく重要ポイントです',
+            '基本事項の確認から応用問題まで段階的に演習し、検算習慣を徹底しましょう'
           ]
         },
         predicted_questions: [
@@ -97,36 +128,57 @@ app.post('/api/ai/analyze-test', async (req, res) => {
 
     const parts: any[] = [];
 
-    if (typeof fileUrl === 'string' && /^https?:\/\//i.test(fileUrl)) {
-      const remoteResp = await fetch(fileUrl, { signal: AbortSignal.timeout(20000) });
-      if (!remoteResp.ok) {
-        return res.status(400).json({
-          error: 'ファイルURLからの読み込みに失敗しました',
-          message: `ストレージURLの取得に失敗しました (HTTP ${remoteResp.status})`,
-        });
-      }
-      const arrayBuf = await remoteResp.arrayBuffer();
-      if (arrayBuf.byteLength > 15 * 1024 * 1024) {
-        return res.status(400).json({
-          error: 'ファイルサイズが大きすぎます',
-          message: 'AI分析に対応しているファイルサイズは15MBまでです。',
-        });
-      }
-      const headerMime = remoteResp.headers.get('content-type')?.split(';')[0]?.trim();
-      const inferredMime = fileUrl.toLowerCase().split('?')[0].endsWith('.pdf')
-        ? 'application/pdf'
-        : 'image/jpeg';
-      const resolvedMime =
-        (headerMime && headerMime !== 'application/octet-stream' ? headerMime : '') ||
-        mimeType ||
-        inferredMime;
+    const extractedDriveId =
+      (typeof driveFileId === 'string' && driveFileId.trim()) ||
+      (typeof fileUrl === 'string'
+        ? fileUrl.match(/drive\.google\.com\/file\/d\/([^/?#]+)/)?.[1] ||
+          fileUrl.match(/[?&]id=([^&]+)/)?.[1] ||
+          ''
+        : '');
 
-      parts.push({
-        inlineData: {
-          data: Buffer.from(arrayBuf).toString('base64'),
-          mimeType: resolvedMime,
-        },
-      });
+    const fetchTargetUrl = extractedDriveId
+      ? `https://drive.google.com/uc?export=download&id=${encodeURIComponent(extractedDriveId)}`
+      : typeof fileUrl === 'string' && /^https?:\/\//i.test(fileUrl)
+      ? fileUrl
+      : '';
+
+    let attachedDriveBinary = false;
+    if (fetchTargetUrl) {
+      try {
+        const remoteResp = await fetch(fetchTargetUrl, {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(20000),
+        });
+        if (remoteResp.ok) {
+          const headerMime = remoteResp.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+          if (!headerMime || !headerMime.includes('text/html')) {
+            const arrayBuf = await remoteResp.arrayBuffer();
+            if (arrayBuf.byteLength > 0 && arrayBuf.byteLength <= 15 * 1024 * 1024) {
+              const inferredMime =
+                fetchTargetUrl.toLowerCase().split('?')[0].endsWith('.pdf') ||
+                String(fileName || '').toLowerCase().endsWith('.pdf')
+                  ? 'application/pdf'
+                  : 'image/jpeg';
+              const resolvedMime =
+                (headerMime && headerMime !== 'application/octet-stream' ? headerMime : '') ||
+                mimeType ||
+                inferredMime;
+
+              if (resolvedMime.startsWith('image/') || resolvedMime === 'application/pdf') {
+                parts.push({
+                  inlineData: {
+                    data: Buffer.from(arrayBuf).toString('base64'),
+                    mimeType: resolvedMime,
+                  },
+                });
+                attachedDriveBinary = true;
+              }
+            }
+          }
+        }
+      } catch (fetchErr) {
+        console.warn('Non-fatal error fetching remote file for AI analysis:', fetchErr);
+      }
     } else if (fileData && mimeType) {
       const cleanData = fileData.includes('base64,') ? fileData.split('base64,')[1] : fileData;
       parts.push({
@@ -137,9 +189,18 @@ app.post('/api/ai/analyze-test', async (req, res) => {
       });
     }
 
+    const driveMetaLines = [
+      fileTitle ? `・タイトル: ${fileTitle}` : '',
+      fileName ? `・ファイル名: ${fileName}` : '',
+      requestedSubject ? `・教科: ${requestedSubject}` : '',
+      fileUrl ? `・参照URL: ${fileUrl}` : '',
+    ].filter(Boolean);
+
     const promptText = `
-添付された過去のテスト問題（画像/PDF/テキスト）から傾向を分析し、予想問題を作成してください。
-${textPrompt ? `【問題文・テキスト入力】:\n${textPrompt}` : ''}
+添付されたテスト問題・教材情報（画像/PDF/タイトル・教科・テキスト）から定期テストの出題傾向を分析し、予想問題を作成してください。
+${driveMetaLines.length > 0 ? `【対象ファイル情報（Googleドライブ）】:\n${driveMetaLines.join('\n')}` : ''}
+${!attachedDriveBinary && driveMetaLines.length > 0 ? '※ファイル本体が直接取得できない場合は、上記のタイトル・教科・ファイル名および入力テキストから想定される単元・出題傾向を的確に分析してください。' : ''}
+${textPrompt ? `【問題文・補足指示】:\n${textPrompt}` : ''}
 `.trim();
 
     parts.push({ text: promptText });

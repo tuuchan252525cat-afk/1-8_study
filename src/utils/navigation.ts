@@ -12,6 +12,7 @@ export const VALID_TABS: readonly AppTab[] = [
   'forum',
   'mypage',
   'edit',
+  'admin',
 ];
 
 /**
@@ -35,8 +36,9 @@ export const getAppBasePath = (): string => {
   const segments = pathname.split('/').filter(Boolean);
 
   if (segments.length > 0) {
-    // If the path ends with a route like 'edit', exclude it to find the base repository path
-    if (segments[segments.length - 1] === 'edit') {
+    // If the path ends with a route like 'edit' or 'admin', exclude it to find the base repository path
+    const lastSeg = segments[segments.length - 1];
+    if (lastSeg === 'edit' || lastSeg === 'admin') {
       const parentSegments = segments.slice(0, -1);
       return parentSegments.length > 0 ? `/${parentSegments.join('/')}/` : '/';
     }
@@ -66,12 +68,18 @@ export const getTabFromLocation = (): AppTab => {
   if (tabParam && VALID_TABS.includes(tabParam as AppTab)) {
     return tabParam as AppTab;
   }
+  if (searchParams.has('admin')) {
+    return 'admin';
+  }
   if (searchParams.has('edit')) {
     return 'edit';
   }
 
-  // 3. Check direct pathname: e.g. "/edit" or "/1-8_study/edit"
+  // 3. Check direct pathname: e.g. "/admin", "/edit", "/1-8_study/admin"
   const cleanPath = window.location.pathname.replace(/\/+$/, '');
+  if (cleanPath.endsWith('/admin')) {
+    return 'admin';
+  }
   if (cleanPath.endsWith('/edit')) {
     return 'edit';
   }

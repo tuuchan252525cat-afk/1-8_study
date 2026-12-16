@@ -350,7 +350,7 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!testTitle || !availableTestTitles.includes(testTitle)) {
-      setValidationNotice('対象の定期テストが選択されていません。「定期テスト日程一覧」からテストを追加してください。');
+      setValidationNotice('対象の定期テストが選択されていません。管理者によりテストが登録されるのをお待ちください。');
       return;
     }
     if (activeCount === 0) {
@@ -418,7 +418,7 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
               className="w-full text-xs font-black border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] focus:bg-white focus:outline-none focus:border-[#1c603a] cursor-pointer shadow-2xs disabled:opacity-60"
             >
               {availableTestTitles.length === 0 ? (
-                <option value="">テストが登録されていません（「問題編集」から追加）</option>
+                <option value="">テストがまだ登録されていません（管理者の登録をお待ちください）</option>
               ) : (
                 availableTestTitles.map((t) => (
                   <option key={t} value={t}>

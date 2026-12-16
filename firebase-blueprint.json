@@ -96,6 +96,7 @@
         "id": { "type": "string" },
         "title": { "type": "string", "maxLength": 128 },
         "date": { "type": "string", "maxLength": 32 },
+        "isPublished": { "type": "boolean" },
         "createdAt": { "type": "string", "maxLength": 32 }
       },
       "required": ["id", "title", "date"]
@@ -110,7 +111,7 @@
         "password": { "type": "string", "maxLength": 64 },
         "hasCustomPassword": { "type": "boolean" },
         "avatarColor": { "type": "string", "maxLength": 16 },
-        "role": { "type": "string", "enum": ["student", "teacher"] },
+        "role": { "type": "string", "enum": ["student", "teacher", "admin"] },
         "updatedAt": { "type": "string" }
       },
       "required": ["attendanceNumber", "nickname"]
@@ -122,6 +123,7 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "testTitle": { "type": "string", "maxLength": 128 },
+        "isPublished": { "type": "boolean" },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "testTitle"]

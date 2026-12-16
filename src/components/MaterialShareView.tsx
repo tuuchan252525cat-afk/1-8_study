@@ -37,7 +37,7 @@ const MATERIALS_GAS_API_URL =
   'https://script.google.com/macros/s/AKfycbzjsgDc3Yq7n9QeWHuXCCaaCi02p8GhYcK30ljVWPZT_wQMCw0mDw6pQdSMPfiixB79TA/exec';
 
 export const MaterialShareView: React.FC = () => {
-  const { setCurrentTab } = useApp();
+  const { setCurrentTab, isAdmin } = useApp();
 
   const [driveMaterials, setDriveMaterials] = useState<DriveMaterial[]>([]);
   const [driveFolders, setDriveFolders] = useState<DriveFolder[]>([]);
@@ -371,14 +371,16 @@ export const MaterialShareView: React.FC = () => {
               <span>🔄 最新に更新</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setCurrentTab('edit')}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
-              title="小テストや定期テストの編集"
-            >
-              <span>問題編集 (/edit)</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setCurrentTab('edit')}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
+                title="小テストや定期テストの編集"
+              >
+                <span>問題編集 (/edit)</span>
+              </button>
+            )}
 
             <button
               type="button"

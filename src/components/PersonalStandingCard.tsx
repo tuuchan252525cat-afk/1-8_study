@@ -1,6 +1,14 @@
-import React from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
-import { PUBLIC_TOP_LIMIT, calcSubjectAverage, formatSignedRate } from '../utils/privacyRankings';
+import {
+  PUBLIC_TOP_LIMIT,
+  calcSubjectAverage,
+  formatSignedRate,
+  getComparableBaselineRecords,
+  getDefaultComparableBaselineRecord,
+  calculateRateDeltaAgainstBaseline,
+  getRecordSubjectAverage,
+} from '../utils/privacyRankings';
 import { TrendingUp, Award, Edit3, Lock, BookOpen } from 'lucide-react';
 
 interface Props {
@@ -8,17 +16,63 @@ interface Props {
 }
 
 export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
-  const { currentStudent, personalStanding, activeTestTitle } = useApp();
+  const {
+    currentStudent,
+    personalStanding,
+    activeTestTitle,
+    isActiveTestPublished,
+    myAllRecords,
+  } = useApp();
+
+  const myActiveRecord = useMemo(() => {
+    const trimmed = activeTestTitle.trim();
+    if (!trimmed) return null;
+    return myAllRecords.find((r) => r.testTitle.trim() === trimmed) || null;
+  }, [myAllRecords, activeTestTitle]);
+
+  const comparableRecords = useMemo(
+    () => getComparableBaselineRecords(myActiveRecord, myAllRecords),
+    [myActiveRecord, myAllRecords]
+  );
+
+  const defaultBaselineRecord = useMemo(
+    () => getDefaultComparableBaselineRecord(myActiveRecord, myAllRecords),
+    [myActiveRecord, myAllRecords]
+  );
+
+  const [selectedBaselineTitle, setSelectedBaselineTitle] = useState<string>(
+    () => defaultBaselineRecord?.testTitle || ''
+  );
+
+  useEffect(() => {
+    const stillValid = comparableRecords.some(
+      (rec) => rec.testTitle === selectedBaselineTitle
+    );
+    if (!stillValid) {
+      setSelectedBaselineTitle(defaultBaselineRecord?.testTitle || '');
+    }
+  }, [activeTestTitle, comparableRecords, defaultBaselineRecord, selectedBaselineTitle]);
 
   if (!currentStudent) return null;
+
+  const selectedBaselineRecord =
+    comparableRecords.find((rec) => rec.testTitle === selectedBaselineTitle) ||
+    defaultBaselineRecord ||
+    null;
+
+  const selectableRateDelta = calculateRateDeltaAgainstBaseline(
+    myActiveRecord,
+    selectedBaselineRecord
+  );
 
   const hasScore =
     personalStanding.totalMaxScore !== undefined ||
     personalStanding.rank > 0 ||
     personalStanding.totalScore > 0;
-  const growthRateDelta = personalStanding.growthRateDelta ?? 0;
-  const isPositiveGrowth = growthRateDelta > 0.05;
-  const isNegativeGrowth = growthRateDelta < -0.05;
+  const hasComparableBaseline = comparableRecords.length > 0 && selectableRateDelta !== null;
+  const effectiveGrowthDelta = selectableRateDelta ?? 0;
+  const isPositiveGrowth = hasComparableBaseline && effectiveGrowthDelta > 0.05;
+  const isNegativeGrowth = hasComparableBaseline && effectiveGrowthDelta < -0.05;
   const totalMaxScore = personalStanding.totalMaxScore || 500;
   const scoreRate =
     personalStanding.scoreRate !== undefined
@@ -33,8 +87,13 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
         );
   const averageScoreLabel = averageScore.toFixed(1);
 
-  const rankDisplay = personalStanding.rank > 0 ? `${personalStanding.rank}位` : '集計中';
-  const totalCount = Math.max(personalStanding.totalParticipants, hasScore ? 1 : 0);
+  const rankDisplay =
+    isActiveTestPublished && personalStanding.rank > 0
+      ? `${personalStanding.rank}位`
+      : '集計中';
+  const totalCount = isActiveTestPublished
+    ? Math.max(personalStanding.totalParticipants, hasScore ? 1 : 0)
+    : 0;
 
   return (
     <div className="bg-white rounded-3xl p-5 sm:p-7 border border-stone-200/90 shadow-xs relative overflow-hidden">
@@ -43,11 +102,17 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
         <div className="flex items-center gap-3">
           <span
             className={`w-11 h-11 rounded-2xl flex items-center justify-center text-white font-black shadow-xs shrink-0 ${
-              currentStudent.role === 'teacher' ? 'text-xs' : 'text-base'
+              currentStudent.role === 'teacher' || currentStudent.role === 'admin'
+                ? 'text-xs'
+                : 'text-base'
             }`}
             style={{ backgroundColor: currentStudent.avatarColor }}
           >
-            {currentStudent.role === 'teacher' ? '先生' : currentStudent.attendanceNumber}
+            {currentStudent.role === 'admin'
+              ? '管理'
+              : currentStudent.role === 'teacher'
+              ? '先生'
+              : currentStudent.attendanceNumber}
           </span>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
@@ -55,7 +120,9 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
                 {currentStudent.nickname}
               </span>
               <span className="text-xs text-stone-500 font-bold bg-stone-100 px-2 py-0.5 rounded-md">
-                {currentStudent.role === 'teacher'
+                {currentStudent.role === 'admin'
+                  ? '管理者アカウント'
+                  : currentStudent.role === 'teacher'
                   ? '先生用アカウント'
                   : `出席番号 ${currentStudent.attendanceNumber}番`}
               </span>
@@ -86,15 +153,30 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
         <div className="mb-4 px-4 py-3 rounded-2xl bg-[#f4f8f5] border border-[#1c603a]/25 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs sm:text-sm font-black text-slate-900 tabular-nums">
             <Lock className="w-4 h-4 text-[#1c603a] shrink-0" />
-            <span>
-              あなたの記録：<span className="text-[#1c603a] text-base">{personalStanding.totalScore}点</span>
-              （現在 <span className="text-[#1c603a]">{rankDisplay}</span> / 記録数 {totalCount}件中 · 全教科平均：<span className="text-[#1c603a]">{averageScoreLabel}点</span>）
-            </span>
+            {isActiveTestPublished ? (
+              <span>
+                あなたの記録：
+                <span className="text-[#1c603a] text-base">{personalStanding.totalScore}点</span>
+                （現在 <span className="text-[#1c603a]">{rankDisplay}</span> / 記録数 {totalCount}件中 · 全教科平均：<span className="text-[#1c603a]">{averageScoreLabel}点</span>）
+              </span>
+            ) : (
+              <span>
+                あなたの記録：
+                <span className="text-[#1c603a] text-base">{personalStanding.totalScore}点</span>
+                （全教科平均：<span className="text-[#1c603a]">{averageScoreLabel}点</span> · 得点率 <span className="text-[#1c603a]">{scoreRate}%</span>）
+              </span>
+            )}
           </div>
-          {personalStanding.rank > PUBLIC_TOP_LIMIT && (
-            <span className="text-[11px] font-bold text-stone-600">
-              ※ 全体公開ランキングは上位{PUBLIC_TOP_LIMIT}名のみ表示（あなたの順位は本人のみ確認可能）
+          {!isActiveTestPublished ? (
+            <span className="text-[11px] font-bold text-amber-800">
+              ※ 順位・全体ランキングは管理者が公開するまで非表示です
             </span>
+          ) : (
+            personalStanding.rank > PUBLIC_TOP_LIMIT && (
+              <span className="text-[11px] font-bold text-stone-600">
+                ※ 全体公開ランキングは上位{PUBLIC_TOP_LIMIT}名のみ表示（あなたの順位は本人のみ確認可能）
+              </span>
+            )
           )}
         </div>
       )}
@@ -110,59 +192,107 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
                 </div>
                 <span className="font-black text-slate-800 text-xs">総合順位</span>
               </div>
-              <span className="text-[11px] font-bold text-stone-400">
-                {totalCount}件中
-              </span>
+              {isActiveTestPublished && (
+                <span className="text-[11px] font-bold text-stone-400">
+                  {totalCount}件中
+                </span>
+              )}
             </div>
             <div>
-              <div className="flex items-baseline gap-1.5 mt-1">
-                <span className="text-3xl font-black text-slate-900 tabular-nums">
-                  {personalStanding.rank > 0 ? personalStanding.rank : '-'}
-                </span>
-                <span className="text-xs font-black text-slate-600">位</span>
-              </div>
-              <p className="text-[11px] text-[#1c603a] font-extrabold mt-1.5 flex items-center gap-1">
-                {personalStanding.rank > 0 && totalCount > 0 ? (
-                  <span>◎ 上位 {Math.round((personalStanding.rank / totalCount) * 100)}% 以内</span>
-                ) : (
-                  <span>◎ 順位を集計しています</span>
-                )}
-              </p>
+              {!isActiveTestPublished ? (
+                <>
+                  <div className="text-lg font-black text-amber-700 mt-1">
+                    集計中（公開待ち）
+                  </div>
+                  <p className="text-[11px] text-stone-500 font-bold mt-1.5">
+                    ◎ 管理者が公開するとクラス内順位が表示されます
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-baseline gap-1.5 mt-1">
+                    <span className="text-3xl font-black text-slate-900 tabular-nums">
+                      {personalStanding.rank > 0 ? personalStanding.rank : '-'}
+                    </span>
+                    <span className="text-xs font-black text-slate-600">位</span>
+                  </div>
+                  <p className="text-[11px] text-[#1c603a] font-extrabold mt-1.5 flex items-center gap-1">
+                    {personalStanding.rank > 0 && totalCount > 0 ? (
+                      <span>◎ 上位 {Math.round((personalStanding.rank / totalCount) * 100)}% 以内</span>
+                    ) : (
+                      <span>◎ 順位を集計しています</span>
+                    )}
+                  </p>
+                </>
+              )}
             </div>
           </div>
 
-          {/* Card 2: 成長度（最低平均点比） */}
-          <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between">
-            <div className="flex items-center justify-between text-xs text-stone-500 mb-2">
+          {/* Card 2: 成長度（比較対象テストを手動選択可能） */}
+          <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between text-xs text-stone-500">
               <div className="flex items-center gap-2">
                 <div className="w-7 h-7 rounded-full bg-emerald-100 flex items-center justify-center text-emerald-700">
                   <TrendingUp className="w-4 h-4" />
                 </div>
-                <span className="font-black text-slate-800 text-xs">成長度（最低平均点比）</span>
+                <span className="font-black text-slate-800 text-xs">成長度（比較選択）</span>
               </div>
-              {personalStanding.growthRank && (
+              {isActiveTestPublished && personalStanding.growthRank && (
                 <span className="text-[11px] font-extrabold text-[#1c603a]">
                   上昇率 {personalStanding.growthRank}位
                 </span>
               )}
             </div>
+
             <div>
-              <div className="flex items-baseline gap-1.5 mt-1 flex-wrap">
-                <span
-                  className={`text-3xl font-black tabular-nums ${
-                    isPositiveGrowth
-                      ? 'text-[#1c603a]'
-                      : isNegativeGrowth
-                      ? 'text-rose-600'
-                      : 'text-slate-800'
-                  }`}
-                >
-                  {formatSignedRate(growthRateDelta)}
-                </span>
+              <div className="flex items-baseline gap-1.5 mt-0.5 flex-wrap">
+                {hasComparableBaseline ? (
+                  <span
+                    className={`text-3xl font-black tabular-nums ${
+                      isPositiveGrowth
+                        ? 'text-[#1c603a]'
+                        : isNegativeGrowth
+                        ? 'text-rose-600'
+                        : 'text-slate-800'
+                    }`}
+                  >
+                    {formatSignedRate(effectiveGrowthDelta)}
+                  </span>
+                ) : (
+                  <span className="text-2xl font-black text-stone-400 tabular-nums">
+                    ---
+                  </span>
+                )}
               </div>
-              <p className="text-[11px] text-stone-500 mt-1.5 font-bold line-clamp-1">
-                ◎ 最低全教科平均点の回との比較（総合得点率）
-              </p>
+
+              <div className="mt-2">
+                {hasComparableBaseline ? (
+                  <label className="block">
+                    <span className="text-[10px] font-black text-stone-500 block mb-1">
+                      比較対象のテストを選択
+                    </span>
+                    <select
+                      aria-label="比較対象のテストを選択"
+                      value={selectedBaselineRecord?.testTitle || ''}
+                      onChange={(e) => setSelectedBaselineTitle(e.target.value)}
+                      className="w-full text-[11px] font-bold text-slate-800 bg-white border border-stone-300 rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-[#1c603a] cursor-pointer"
+                    >
+                      {comparableRecords.map((rec) => {
+                        const avg = getRecordSubjectAverage(rec).toFixed(1);
+                        return (
+                          <option key={rec.id || rec.testTitle} value={rec.testTitle}>
+                            {rec.testTitle} (平均{avg}点)
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                ) : (
+                  <p className="text-[11px] text-stone-500 font-bold mt-1">
+                    比較データなし（他回の記録を追加すると比較できます）
+                  </p>
+                )}
+              </div>
             </div>
           </div>
 
@@ -191,15 +321,17 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
               <div className="text-[11px] text-[#1c603a] font-black mt-1 tabular-nums">
                 全教科平均：{averageScoreLabel}点
               </div>
-              <div className="text-[11px] text-stone-500 font-bold mt-0.5 flex items-center gap-1.5 tabular-nums">
-                {personalStanding.classAverage !== undefined && (
-                  <>
-                    <span>TOP {PUBLIC_TOP_LIMIT}平均: {personalStanding.classAverage}点</span>
-                    <span aria-hidden="true">·</span>
-                  </>
-                )}
-                <span>最高: {personalStanding.classMax ?? personalStanding.totalScore}点</span>
-              </div>
+              {isActiveTestPublished && (
+                <div className="text-[11px] text-stone-500 font-bold mt-0.5 flex items-center gap-1.5 tabular-nums">
+                  {personalStanding.classAverage !== undefined && (
+                    <>
+                      <span>TOP {PUBLIC_TOP_LIMIT}平均: {personalStanding.classAverage}点</span>
+                      <span aria-hidden="true">·</span>
+                    </>
+                  )}
+                  <span>最高: {personalStanding.classMax ?? personalStanding.totalScore}点</span>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -214,7 +346,9 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
               : '定期テストがまだ登録されていません'}
           </p>
           <p className="text-xs text-stone-500 font-medium mt-1">
-            点数を記録すると、あなた専用の順位（記録数 {personalStanding.totalParticipants}件中）と成長度が表示されます。
+            {isActiveTestPublished
+              ? `点数を記録すると、あなた専用の順位（記録数 ${personalStanding.totalParticipants}件中）と成長度が表示されます。`
+              : '点数を記録すると、あなたの合計得点・全教科平均・成長度を確認できます。'}
           </p>
           <button
             onClick={onOpenScoreInput}

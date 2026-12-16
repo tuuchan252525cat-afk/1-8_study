@@ -12,12 +12,23 @@ export type SubjectKey =
   | 'other';
 
 export interface Student {
-  attendanceNumber: number; // 1 to 40 (students), 101 to 102 (teachers)
+  attendanceNumber: number; // 1 to 40 (students), 101 to 102 (teachers), 999 (admin)
   nickname: string;
   avatarColor: string;
-  role?: 'student' | 'teacher';
+  role?: 'student' | 'teacher' | 'admin';
+  email?: string;
   hasCustomPassword?: boolean;
   password?: string;
+}
+
+export interface AdminTestSummary {
+  id: string;
+  title: string;
+  date: string;
+  isPublished: boolean;
+  submittedCount: number;
+  createdAt?: string;
+  hasSchedule?: boolean;
 }
 
 export interface SubjectScores {
@@ -175,6 +186,7 @@ export interface PeriodicTestSchedule {
   id: string;
   title: string;
   date: string; // YYYY-MM-DD
+  isPublished?: boolean;
   createdAt?: string;
 }
 
@@ -189,7 +201,8 @@ export type AppTab =
   | 'materials'
   | 'forum'
   | 'mypage'
-  | 'edit';
+  | 'edit'
+  | 'admin';
 
 export type MaterialSubject = 'all' | string;
 

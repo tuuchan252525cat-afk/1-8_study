@@ -68,23 +68,27 @@ service cloud.firestore {
       }
     }
 
-    // Periodic test schedules for countdown
+    // Periodic test schedules for countdown and publication control
     match /periodicTests/{testId} {
       allow read: if true;
-      allow create, update, delete: if isValidId(testId);
+      allow create, update: if isValidId(testId)
+        && (!request.resource.data.keys().hasAny(['isPublished']) || request.resource.data.isPublished is bool);
+      allow delete: if isValidId(testId);
     }
 
-    // Anonymous per-test leaderboards (TOP-N queried via orderBy + limit)
+    // Anonymous per-test leaderboards (TOP-N queried via orderBy + limit, gated by isPublished == true)
     match /testLeaderboards/{testId} {
       allow read: if true;
       allow create, update: if isValidId(testId)
         && request.resource.data.keys().hasAll(['id', 'testTitle'])
         && request.resource.data.testTitle is string
-        && request.resource.data.testTitle.size() <= 128;
+        && request.resource.data.testTitle.size() <= 128
+        && (!request.resource.data.keys().hasAny(['isPublished']) || request.resource.data.isPublished is bool);
       allow delete: if isValidId(testId);
 
       match /entries/{entryId} {
-        allow read: if true;
+        allow read: if exists(/databases/$(database)/documents/testLeaderboards/$(testId))
+          && get(/databases/$(database)/documents/testLeaderboards/$(testId)).data.isPublished == true;
         allow create, update: if isValidId(testId) && isValidId(entryId)
           && !request.resource.data.keys().hasAny(['studentNumber', 'attendanceNumber', 'nickname', 'name'])
           && request.resource.data.keys().hasAll(['score', 'maxScore', 'scoreRate'])
@@ -99,17 +103,19 @@ service cloud.firestore {
       }
     }
 
-    // Anonymous per-test growth leaderboards (TOP-N queried via orderBy + limit)
+    // Anonymous per-test growth leaderboards (TOP-N queried via orderBy + limit, gated by isPublished == true)
     match /growthLeaderboards/{testId} {
       allow read: if true;
       allow create, update: if isValidId(testId)
         && request.resource.data.keys().hasAll(['id', 'testTitle'])
         && request.resource.data.testTitle is string
-        && request.resource.data.testTitle.size() <= 128;
+        && request.resource.data.testTitle.size() <= 128
+        && (!request.resource.data.keys().hasAny(['isPublished']) || request.resource.data.isPublished is bool);
       allow delete: if isValidId(testId);
 
       match /entries/{entryId} {
-        allow read: if true;
+        allow read: if exists(/databases/$(database)/documents/growthLeaderboards/$(testId))
+          && get(/databases/$(database)/documents/growthLeaderboards/$(testId)).data.isPublished == true;
         allow create, update: if isValidId(testId) && isValidId(entryId)
           && !request.resource.data.keys().hasAny(['studentNumber', 'attendanceNumber', 'nickname', 'name'])
           && request.resource.data.keys().hasAll(['rateDelta'])

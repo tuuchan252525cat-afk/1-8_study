@@ -29,6 +29,8 @@ export const MyPageView: React.FC = () => {
   const {
     currentStudent,
     currentStudentNum,
+    isAdmin,
+    isActiveTestPublished,
     testRecords,
     availableTestTitles,
     updateNickname,
@@ -109,23 +111,33 @@ export const MyPageView: React.FC = () => {
           <div className="flex items-center gap-3.5">
             <span
               className={`w-13 h-13 rounded-2xl flex items-center justify-center text-white font-black shadow-xs shrink-0 ${
-                currentStudent.role === 'teacher' ? 'text-sm' : 'text-lg'
+                currentStudent.role === 'teacher' || currentStudent.role === 'admin'
+                  ? 'text-sm'
+                  : 'text-lg'
               }`}
               style={{ backgroundColor: currentStudent.avatarColor }}
             >
-              {currentStudent.role === 'teacher' ? '先生' : currentStudent.attendanceNumber}
+              {currentStudent.role === 'admin'
+                ? '管理'
+                : currentStudent.role === 'teacher'
+                ? '先生'
+                : currentStudent.attendanceNumber}
             </span>
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-xl font-black text-slate-900">{currentStudent.nickname}</h2>
                 <span className="text-xs font-black text-[#1c603a] bg-[#f4f8f5] px-2.5 py-1 rounded-full border border-[#1c603a]/20">
-                  {currentStudent.role === 'teacher'
+                  {currentStudent.role === 'admin'
+                    ? '管理者アカウント'
+                    : currentStudent.role === 'teacher'
                     ? '先生用アカウント'
                     : `出席番号 ${currentStudent.attendanceNumber}番`}
                 </span>
               </div>
               <div className="text-[11px] text-stone-500 font-bold mt-0.5">
-                {currentStudent.role === 'teacher'
+                {currentStudent.role === 'admin' || isAdmin
+                  ? '◎ 1年8組 管理者専用アカウント'
+                  : currentStudent.role === 'teacher'
                   ? '◎ 1年8組 先生専用アカウント'
                   : '◎ 1年8組 生徒専用アカウント'}
               </div>
@@ -232,15 +244,28 @@ export const MyPageView: React.FC = () => {
               <span className="text-xs font-black text-slate-800">総合順位</span>
             </div>
             <div className="text-2xl font-black text-slate-900 tabular-nums">
-              {personalStanding.rank > 0 ? personalStanding.rank : '-'}
-              <span className="text-xs font-bold text-stone-500 ml-1">
-                / {personalStanding.totalParticipants}人中
-              </span>
+              {!isActiveTestPublished ? (
+                <span className="text-base font-black text-amber-700">集計中（公開待ち）</span>
+              ) : (
+                <>
+                  {personalStanding.rank > 0 ? personalStanding.rank : '-'}
+                  <span className="text-xs font-bold text-stone-500 ml-1">
+                    / {personalStanding.totalParticipants}人中
+                  </span>
+                </>
+              )}
             </div>
-            {personalStanding.totalParticipants > 0 && personalStanding.rank > 0 && (
-              <p className="text-[11px] text-[#1c603a] font-black mt-1">
-                ◎ 上位 {Math.round((personalStanding.rank / personalStanding.totalParticipants) * 100)}%
+            {!isActiveTestPublished ? (
+              <p className="text-[11px] text-stone-500 font-bold mt-1">
+                ◎ 管理者が公開するとクラス内順位が表示されます
               </p>
+            ) : (
+              personalStanding.totalParticipants > 0 &&
+              personalStanding.rank > 0 && (
+                <p className="text-[11px] text-[#1c603a] font-black mt-1">
+                  ◎ 上位 {Math.round((personalStanding.rank / personalStanding.totalParticipants) * 100)}%
+                </p>
+              )
             )}
           </div>
 
@@ -252,12 +277,14 @@ export const MyPageView: React.FC = () => {
               <span className="text-xs font-black text-slate-800">合計得点</span>
             </div>
             <div className="text-2xl font-black text-slate-900 tabular-nums">
-              {personalStanding.rank > 0 ? personalStanding.totalScore : '-'}
+              {personalStanding.totalMaxScore !== undefined || personalStanding.totalScore > 0
+                ? personalStanding.totalScore
+                : '-'}
               <span className="text-xs font-bold text-stone-500 ml-1">
                 / {personalStanding.totalMaxScore || 500}点満点
               </span>
             </div>
-            {personalStanding.rank > 0 && (
+            {(personalStanding.totalMaxScore !== undefined || personalStanding.totalScore > 0) && (
               <p className="text-[11px] text-[#1c603a] font-black mt-1 tabular-nums">
                 全教科平均：
                 {(
@@ -273,7 +300,9 @@ export const MyPageView: React.FC = () => {
             )}
             <p className="text-[11px] text-stone-500 font-bold mt-0.5 tabular-nums">
               {personalStanding.totalMaxScore !== undefined && personalStanding.scoreRate !== undefined
-                ? `◎ 得点率 ${personalStanding.scoreRate}% (全${Math.max(personalStanding.totalParticipants, 1)}件中)`
+                ? isActiveTestPublished
+                  ? `◎ 得点率 ${personalStanding.scoreRate}% (全${Math.max(personalStanding.totalParticipants, 1)}件中)`
+                  : `◎ 得点率 ${personalStanding.scoreRate}%`
                 : '◎ 点数を記録すると集計されます'}
             </p>
           </div>
@@ -286,7 +315,7 @@ export const MyPageView: React.FC = () => {
               <span className="text-xs font-black text-slate-800">成長度順位（最低平均点比）</span>
             </div>
             <div className="text-2xl font-black text-[#1c603a] tabular-nums">
-              {personalStanding.growthRank ? (
+              {isActiveTestPublished && personalStanding.growthRank ? (
                 <>
                   {personalStanding.growthRank}
                   <span className="text-xs font-bold text-stone-600 ml-1">
@@ -294,7 +323,9 @@ export const MyPageView: React.FC = () => {
                   </span>
                 </>
               ) : (
-                '集計中'
+                <span className="text-base font-black text-amber-700">
+                  {isActiveTestPublished ? '集計中' : '集計中（公開待ち）'}
+                </span>
               )}
             </div>
             <p className="text-[11px] text-stone-500 font-bold mt-1">

@@ -9,6 +9,9 @@ import {
   calcSubjectAverage,
   findLowestAverageBaselineRecord,
   calculateLowestAverageRateDelta,
+  getComparableBaselineRecords,
+  getDefaultComparableBaselineRecord,
+  calculateRateDeltaAgainstBaseline,
   calculateAnonymousGrowthFromEntries,
   formatSignedRate,
 } from './privacyRankings.js';
@@ -167,4 +170,30 @@ test('calculateAnonymousGrowthFromEntries sorts strictly by rateDelta without re
   assert.equal(ranked[2].rateDelta, 5.2);
   assert.equal(ranked[3].rank, 4);
   assert.equal(ranked[3].rateDelta, 0.0);
+});
+
+test('selectable baseline comparison picks lowest-average other test by default and recalculates rate delta', () => {
+  const t1 = { id: 't1', testTitle: '第1回 定期考査', testDate: '2026-05-15', totalScore: 360, totalMaxScore: 500, subjectCount: 5 }; // avg 72.0, 72.0%
+  const t2 = { id: 't2', testTitle: '2学期中間テスト', testDate: '2026-10-15', totalScore: 400, totalMaxScore: 500, subjectCount: 5 }; // avg 80.0, 80.0%
+  const t3 = { id: 't3', testTitle: '2学期期末テスト', testDate: '2026-11-25', totalScore: 440, totalMaxScore: 500, subjectCount: 5 }; // avg 88.0, 88.0%
+
+  // Single record -> no comparable baseline -> null
+  assert.equal(getComparableBaselineRecords(t1, [t1]).length, 0);
+  assert.equal(getDefaultComparableBaselineRecord(t1, [t1]), null);
+  assert.equal(calculateRateDeltaAgainstBaseline(t1, null), null);
+
+  // Target t3 with all [t1, t2, t3] -> default comparable is t1 (+16.0%)
+  const others = getComparableBaselineRecords(t3, [t1, t2, t3]);
+  assert.equal(others.length, 2);
+  const defaultBaseline = getDefaultComparableBaselineRecord(t3, [t1, t2, t3]);
+  assert.equal(defaultBaseline?.id, 't1');
+  assert.equal(calculateRateDeltaAgainstBaseline(t3, defaultBaseline), 16.0);
+
+  // Manual selection of t2 -> +8.0%
+  assert.equal(calculateRateDeltaAgainstBaseline(t3, t2), 8.0);
+
+  // Target t1 (itself the lowest) still compares against lowest OTHER test t2 -> -8.0%
+  const baselineForT1 = getDefaultComparableBaselineRecord(t1, [t1, t2, t3]);
+  assert.equal(baselineForT1?.id, 't2');
+  assert.equal(calculateRateDeltaAgainstBaseline(t1, baselineForT1), -8.0);
 });

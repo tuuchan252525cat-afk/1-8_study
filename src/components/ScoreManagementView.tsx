@@ -3,13 +3,14 @@ import { useApp } from '../context/AppContext';
 import { PersonalStandingCard } from './PersonalStandingCard';
 import { ScoreInputModal } from './ScoreInputModal';
 import { PUBLIC_TOP_LIMIT, calcSubjectAverage, formatSignedRate } from '../utils/privacyRankings';
-import { Plus, Award, Trophy, ShieldCheck } from 'lucide-react';
+import { Plus, Award, Trophy, ShieldCheck, Clock } from 'lucide-react';
 
 export const ScoreManagementView: React.FC = () => {
   const {
     availableTestTitles,
     activeTestTitle,
     setActiveTestTitle,
+    isActiveTestPublished,
     anonymousRankings,
     anonymousGrowthRankings,
     topScoreSummary,
@@ -19,16 +20,24 @@ export const ScoreManagementView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'ranks' | 'comparison' | 'growth'>('ranks');
   const [isModalOpen, setIsModalOpen] = useState(false);
 
-  // Defensive UI-level guard: never render rank > PUBLIC_TOP_LIMIT in DOM
-  const visibleTopRankings = anonymousRankings
-    .filter((item) => item.rank >= 1 && item.rank <= PUBLIC_TOP_LIMIT)
-    .slice(0, PUBLIC_TOP_LIMIT);
+  const isPubliclyOpen = Boolean(activeTestTitle) && isActiveTestPublished;
 
-  const visibleTopGrowthRankings = anonymousGrowthRankings
-    .filter((item) => item.rank >= 1 && item.rank <= PUBLIC_TOP_LIMIT)
-    .slice(0, PUBLIC_TOP_LIMIT);
+  // Defensive UI-level guard: never render rank > PUBLIC_TOP_LIMIT or unpublished entries in DOM
+  const visibleTopRankings = isPubliclyOpen
+    ? anonymousRankings
+        .filter((item) => item.rank >= 1 && item.rank <= PUBLIC_TOP_LIMIT)
+        .slice(0, PUBLIC_TOP_LIMIT)
+    : [];
 
-  const totalRecordCount = Math.max(personalStanding.totalParticipants, visibleTopRankings.length);
+  const visibleTopGrowthRankings = isPubliclyOpen
+    ? anonymousGrowthRankings
+        .filter((item) => item.rank >= 1 && item.rank <= PUBLIC_TOP_LIMIT)
+        .slice(0, PUBLIC_TOP_LIMIT)
+    : [];
+
+  const totalRecordCount = isPubliclyOpen
+    ? Math.max(personalStanding.totalParticipants, visibleTopRankings.length)
+    : 0;
 
   return (
     <div className="space-y-6">
@@ -60,9 +69,15 @@ export const ScoreManagementView: React.FC = () => {
                   ))
                 )}
               </select>
-              <span className="text-xs text-stone-500 font-bold bg-stone-100 px-2.5 py-1 rounded-xl tabular-nums">
-                {totalRecordCount}件の記録
-              </span>
+              {activeTestTitle && !isActiveTestPublished ? (
+                <span className="text-xs text-amber-800 font-black bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-xl">
+                  集計中（非公開）
+                </span>
+              ) : (
+                <span className="text-xs text-stone-500 font-bold bg-stone-100 px-2.5 py-1 rounded-xl tabular-nums">
+                  {totalRecordCount}件の記録
+                </span>
+              )}
             </div>
           </div>
 
@@ -138,7 +153,19 @@ export const ScoreManagementView: React.FC = () => {
               </span>
             </div>
 
-            {visibleTopRankings.length === 0 ? (
+            {activeTestTitle && !isActiveTestPublished ? (
+              <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-amber-200/80 space-y-3">
+                <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+                  <Clock className="w-6 h-6" />
+                </div>
+                <p className="text-sm font-black text-slate-900">
+                  現在、管理者が成績を集計中です。公開されるまでお待ちください
+                </p>
+                <p className="text-xs text-stone-500 font-medium">
+                  ご自身の点数の記録・確認や全教科平均・成長度の確認は上の「マイスコアレポート」からいつでも行えます。
+                </p>
+              </div>
+            ) : visibleTopRankings.length === 0 ? (
               <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-3">
                 <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
                   <Award className="w-6 h-6" />
@@ -285,7 +312,19 @@ export const ScoreManagementView: React.FC = () => {
               </span>
             </div>
 
-            {!topScoreSummary || visibleTopRankings.length === 0 ? (
+            {activeTestTitle && !isActiveTestPublished ? (
+              <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-amber-200/80 space-y-3">
+                <div className="w-11 h-11 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+                  <Clock className="w-5 h-5" />
+                </div>
+                <p className="text-sm font-black text-slate-900">
+                  現在、管理者が成績を集計中です。公開されるまでお待ちください
+                </p>
+                <p className="text-xs text-stone-500 font-medium">
+                  管理者が公開を承認すると、上位{PUBLIC_TOP_LIMIT}名のスコア比較とサマリーが表示されます。
+                </p>
+              </div>
+            ) : !topScoreSummary || visibleTopRankings.length === 0 ? (
               <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-2">
                 <div className="w-11 h-11 rounded-full bg-emerald-50 text-[#1c603a] flex items-center justify-center mx-auto">
                   <Trophy className="w-5 h-5" />
@@ -435,7 +474,19 @@ export const ScoreManagementView: React.FC = () => {
               </span>
             </div>
 
-            {visibleTopGrowthRankings.length === 0 ? (
+            {activeTestTitle && !isActiveTestPublished ? (
+              <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-amber-200/80 space-y-3">
+                <div className="w-11 h-11 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+                  <Clock className="w-5 h-5" />
+                </div>
+                <p className="text-sm font-black text-slate-900">
+                  現在、管理者が成績を集計中です。公開されるまでお待ちください
+                </p>
+                <p className="text-xs text-stone-500 font-medium">
+                  ご自身の成長度（比較対象のテスト選択）は上の「マイスコアレポート」でいつでも確認できます。
+                </p>
+              </div>
+            ) : visibleTopGrowthRankings.length === 0 ? (
               <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-2">
                 <p className="text-sm font-black text-slate-800">成長度データは集計中です</p>
                 <p className="text-xs text-stone-500">

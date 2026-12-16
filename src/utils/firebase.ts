@@ -726,20 +726,269 @@ export function subscribeToQuizSubmissions(
 
 /**
  * Saves or updates a periodic test schedule in Firebase Firestore.
+ * Newly created tests default to `isPublished: false`.
  */
 export async function savePeriodicTestToCloud(schedule: PeriodicTestSchedule): Promise<void> {
   try {
     const docId = toSafeFirestoreId(schedule.id);
+    const isPublished = Boolean(schedule.isPublished);
     const payload = sanitizeForFirestore({
       ...schedule,
       id: docId,
+      isPublished,
     });
     const docRef = doc(db, COLLECTIONS.PERIODIC_TESTS, docId);
     await setDoc(docRef, payload, { merge: true });
+
+    const safeLbId = toTestLeaderboardId(schedule.title);
+    const nowIso = new Date().toISOString();
+    await Promise.all([
+      setDoc(
+        doc(db, COLLECTIONS.TEST_LEADERBOARDS, safeLbId),
+        sanitizeForFirestore({
+          id: safeLbId,
+          testTitle: schedule.title.slice(0, 128),
+          isPublished,
+          updatedAt: nowIso,
+        }),
+        { merge: true }
+      ),
+      setDoc(
+        doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, safeLbId),
+        sanitizeForFirestore({
+          id: safeLbId,
+          testTitle: schedule.title.slice(0, 128),
+          isPublished,
+          updatedAt: nowIso,
+        }),
+        { merge: true }
+      ),
+    ]);
   } catch (err: any) {
     console.error('[Firebase] Failed to save periodic test schedule:', err?.message || err);
     throw new Error(`定期テスト日程のクラウド保存エラー: ${err?.message || err}`);
   }
+}
+
+/**
+ * Toggles the publication state (`isPublished`) for a periodic test and its anonymous leaderboards.
+ */
+export async function setPeriodicTestPublishedInCloud(
+  testId: string,
+  testTitle: string,
+  isPublished: boolean,
+  date = ''
+): Promise<void> {
+  try {
+    const trimmedTitle = (testTitle || '').trim();
+    const safeDocId =
+      testId && !testId.startsWith('record-only-')
+        ? toSafeFirestoreId(testId)
+        : toSafeFirestoreId(`periodic_${toTestLeaderboardId(trimmedTitle)}`);
+    const nowIso = new Date().toISOString();
+
+    await setDoc(
+      doc(db, COLLECTIONS.PERIODIC_TESTS, safeDocId),
+      sanitizeForFirestore({
+        id: safeDocId,
+        title: trimmedTitle,
+        date,
+        isPublished: Boolean(isPublished),
+        updatedAt: nowIso,
+      }),
+      { merge: true }
+    );
+
+    if (trimmedTitle) {
+      const safeLbId = toTestLeaderboardId(trimmedTitle);
+      await Promise.all([
+        setDoc(
+          doc(db, COLLECTIONS.TEST_LEADERBOARDS, safeLbId),
+          sanitizeForFirestore({
+            id: safeLbId,
+            testTitle: trimmedTitle.slice(0, 128),
+            isPublished: Boolean(isPublished),
+            updatedAt: nowIso,
+          }),
+          { merge: true }
+        ),
+        setDoc(
+          doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, safeLbId),
+          sanitizeForFirestore({
+            id: safeLbId,
+            testTitle: trimmedTitle.slice(0, 128),
+            isPublished: Boolean(isPublished),
+            updatedAt: nowIso,
+          }),
+          { merge: true }
+        ),
+      ]);
+    }
+  } catch (err: any) {
+    console.error('[Firebase] Failed to update test publication status:', err?.message || err);
+    throw new Error(`公開設定の更新エラー: ${err?.message || err}`);
+  }
+}
+
+/**
+ * Edits a periodic test's title and/or date, migrating associated testRecords and leaderboards if renamed.
+ */
+export async function renamePeriodicTestInCloud(
+  testId: string,
+  oldTitle: string,
+  newTitle: string,
+  newDate: string,
+  isPublished: boolean
+): Promise<void> {
+  const trimmedOld = (oldTitle || '').trim();
+  const trimmedNew = (newTitle || '').trim();
+  if (!trimmedNew) return;
+  try {
+    const docId =
+      testId && !testId.startsWith('record-only-')
+        ? toSafeFirestoreId(testId)
+        : toSafeFirestoreId(`periodic_${toTestLeaderboardId(trimmedNew)}`);
+    const nowIso = new Date().toISOString();
+
+    await setDoc(
+      doc(db, COLLECTIONS.PERIODIC_TESTS, docId),
+      sanitizeForFirestore({
+        id: docId,
+        title: trimmedNew,
+        date: newDate,
+        isPublished: Boolean(isPublished),
+        updatedAt: nowIso,
+      }),
+      { merge: true }
+    );
+
+    if (trimmedOld && trimmedOld !== trimmedNew) {
+      const recordsSnap = await getDocs(
+        query(collection(db, COLLECTIONS.TEST_RECORDS), where('testTitle', '==', trimmedOld))
+      );
+      const docs = recordsSnap.docs;
+      for (let i = 0; i < docs.length; i += 100) {
+        const batch = writeBatch(db);
+        docs.slice(i, i + 100).forEach((d) => {
+          batch.set(
+            d.ref,
+            sanitizeForFirestore({
+              testTitle: trimmedNew,
+              testDate: newDate || d.data().testDate,
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        });
+        await batch.commit();
+      }
+
+      const oldSafeLbId = toTestLeaderboardId(trimmedOld);
+      const newSafeLbId = toTestLeaderboardId(trimmedNew);
+      await Promise.all([
+        setDoc(
+          doc(db, COLLECTIONS.TEST_LEADERBOARDS, newSafeLbId),
+          sanitizeForFirestore({
+            id: newSafeLbId,
+            testTitle: trimmedNew.slice(0, 128),
+            isPublished: Boolean(isPublished),
+            updatedAt: nowIso,
+          }),
+          { merge: true }
+        ),
+        setDoc(
+          doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, newSafeLbId),
+          sanitizeForFirestore({
+            id: newSafeLbId,
+            testTitle: trimmedNew.slice(0, 128),
+            isPublished: Boolean(isPublished),
+            updatedAt: nowIso,
+          }),
+          { merge: true }
+        ),
+      ]);
+
+      const [oldEntries, oldGrowthEntries] = await Promise.all([
+        getDocs(collection(db, COLLECTIONS.TEST_LEADERBOARDS, oldSafeLbId, 'entries')).catch(() => null),
+        getDocs(collection(db, COLLECTIONS.GROWTH_LEADERBOARDS, oldSafeLbId, 'entries')).catch(() => null),
+      ]);
+      const cleanupRefs: any[] = [
+        doc(db, COLLECTIONS.TEST_LEADERBOARDS, oldSafeLbId),
+        doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, oldSafeLbId),
+      ];
+      if (oldEntries && !oldEntries.empty) {
+        for (const d of oldEntries.docs) {
+          await setDoc(
+            doc(db, COLLECTIONS.TEST_LEADERBOARDS, newSafeLbId, 'entries', d.id),
+            d.data(),
+            { merge: true }
+          );
+          cleanupRefs.push(d.ref);
+        }
+      }
+      if (oldGrowthEntries && !oldGrowthEntries.empty) {
+        for (const d of oldGrowthEntries.docs) {
+          await setDoc(
+            doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, newSafeLbId, 'entries', d.id),
+            d.data(),
+            { merge: true }
+          );
+          cleanupRefs.push(d.ref);
+        }
+      }
+      await deleteDocRefsInBatches(cleanupRefs);
+    } else {
+      const safeLbId = toTestLeaderboardId(trimmedNew);
+      await Promise.all([
+        setDoc(
+          doc(db, COLLECTIONS.TEST_LEADERBOARDS, safeLbId),
+          sanitizeForFirestore({
+            id: safeLbId,
+            testTitle: trimmedNew.slice(0, 128),
+            isPublished: Boolean(isPublished),
+            updatedAt: nowIso,
+          }),
+          { merge: true }
+        ),
+        setDoc(
+          doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, safeLbId),
+          sanitizeForFirestore({
+            id: safeLbId,
+            testTitle: trimmedNew.slice(0, 128),
+            isPublished: Boolean(isPublished),
+            updatedAt: nowIso,
+          }),
+          { merge: true }
+        ),
+      ]);
+    }
+  } catch (err: any) {
+    console.error('[Firebase] Failed to rename/edit periodic test:', err?.message || err);
+    throw new Error(`定期テストの編集エラー: ${err?.message || err}`);
+  }
+}
+
+/**
+ * Admin-only helper: returns submitted record counts per test title from Firestore using server-side count().
+ */
+export async function fetchTestSubmissionCountsFromCloud(
+  testTitles: string[]
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  const unique = Array.from(new Set(testTitles.map((t) => t.trim()).filter(Boolean)));
+  await Promise.all(
+    unique.map(async (title) => {
+      try {
+        const snap = await getCountFromServer(
+          query(collection(db, COLLECTIONS.TEST_RECORDS), where('testTitle', '==', title))
+        );
+        counts[title] = snap.data().count;
+      } catch {
+        counts[title] = 0;
+      }
+    })
+  );
+  return counts;
 }
 
 /**
@@ -764,10 +1013,12 @@ export async function fetchPeriodicTestsFromCloud(): Promise<PeriodicTestSchedul
     const list: PeriodicTestSchedule[] = [];
     snap.forEach((d) => {
       const item = d.data() as PeriodicTestSchedule;
-      if (item && item.title && item.date) {
+      if (item && item.title) {
         list.push({
           ...item,
           id: item.id || d.id,
+          date: item.date || '',
+          isPublished: Boolean(item.isPublished),
         });
       }
     });
@@ -793,10 +1044,12 @@ export function subscribeToPeriodicTests(
         const list: PeriodicTestSchedule[] = [];
         snapshot.forEach((d) => {
           const item = d.data() as PeriodicTestSchedule;
-          if (item && item.title && item.date) {
+          if (item && item.title) {
             list.push({
               ...item,
               id: item.id || d.id,
+              date: item.date || '',
+              isPublished: Boolean(item.isPublished),
             });
           }
         });

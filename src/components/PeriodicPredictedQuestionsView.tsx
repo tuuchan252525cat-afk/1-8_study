@@ -61,6 +61,7 @@ export const PeriodicPredictedQuestionsView: React.FC = () => {
     getMyQuizStanding,
     allSubjects,
     setCurrentTab,
+    isAdmin,
   } = useApp();
 
   const gasBaseUrl = getMaterialsGasApiUrl();
@@ -990,15 +991,17 @@ export const PeriodicPredictedQuestionsView: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
-            <button
-              type="button"
-              onClick={() => setCurrentTab('edit')}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
-            >
-              <span>問題編集 (/edit)</span>
-            </button>
-          </div>
+          {isAdmin && (
+            <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+              <button
+                type="button"
+                onClick={() => setCurrentTab('edit')}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
+              >
+                <span>問題編集 (/edit)</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 2. Top Segment Tabs: AI Exam Prediction vs Drive Practice Tests */}

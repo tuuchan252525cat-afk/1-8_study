@@ -16,6 +16,7 @@ import {
   SubjectScores,
   SubjectScoreDetail,
   PeriodicTestSchedule,
+  AdminTestSummary,
 } from '../types';
 import {
   INITIAL_STUDENTS,
@@ -70,6 +71,9 @@ import {
   fetchQuizSubmissionsFromCloud,
   subscribeToQuizSubmissions,
   savePeriodicTestToCloud,
+  setPeriodicTestPublishedInCloud,
+  renamePeriodicTestInCloud,
+  fetchTestSubmissionCountsFromCloud,
   fetchPeriodicTestsFromCloud,
   subscribeToPeriodicTests,
   fetchDeletedTestTitlesFromCloud,
@@ -95,12 +99,16 @@ import { AppTab } from '../types';
 export type { AppTab };
 
 interface AppContextType {
-  // Auth & Student State
+  // Auth & Student / Admin State
   students: Student[];
   currentStudent: Student | null;
   currentStudentNum: number;
   isLoggedIn: boolean;
+  isAdmin: boolean;
   login: (attendanceNumber: number, password?: string) => { success: boolean; error?: string };
+  loginAdmin: (password: string) => Promise<{ success: boolean; error?: string }>;
+  setupAdmin: (password: string) => Promise<{ success: boolean; error?: string }>;
+  fetchAdminStatus: () => Promise<{ configured: boolean }>;
   logout: () => void;
   updateNickname: (newNickname: string) => void;
   updatePassword: (password: string) => void;
@@ -114,10 +122,14 @@ interface AppContextType {
 
   // Test & Score Management
   testRecords: TestRecord[];
+  myAllRecords: TestRecord[];
   periodicTests: PeriodicTestSchedule[];
   availableTestTitles: string[];
   activeTestTitle: string;
   setActiveTestTitle: (title: string) => void;
+  isActiveTestPublished: boolean;
+  adminTests: AdminTestSummary[];
+  refreshAdminTests: () => Promise<void>;
   saveMyScore: (
     testTitle: string,
     testDate: string,
@@ -125,6 +137,8 @@ interface AppContextType {
     maxScores?: SubjectScores
   ) => void;
   addPeriodicTest: (title: string, date: string) => Promise<void>;
+  updatePeriodicTest: (testId: string, oldTitle: string, newTitle: string, newDate: string) => Promise<void>;
+  togglePeriodicTestPublish: (testId: string, title: string, isPublished: boolean, date?: string) => Promise<void>;
   deletePeriodicTest: (testId: string, testTitle?: string) => Promise<void>;
 
   // Privacy Protected Rankings (Public TOP-N Only & Personal)
@@ -253,11 +267,14 @@ function mergeTestRecord(existing: TestRecord | undefined, incoming: TestRecord)
 }
 
 export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  // 1. Current Student State
+  // 1. Current Student & Admin Auth State
   const [students, setStudents] = useState<Student[]>(INITIAL_STUDENTS);
   const [currentStudentNum, setCurrentStudentNum] = useState<number>(1);
   const [passwords, setPasswords] = useState<Record<number, string>>({});
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminSession, setAdminSession] = useState<{ nickname: string } | null>(null);
+  const [adminTests, setAdminTests] = useState<AdminTestSummary[]>([]);
 
   // 2. Main Content States
   const [customSubjects, setCustomSubjects] = useState<SubjectOption[]>([]);
@@ -313,6 +330,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const savedNum = await getPersistentItem<number>(STORAGE_KEYS.CURRENT_STUDENT_NUM, 1);
         const savedPasses = await getPersistentItem<Record<number, string>>(STORAGE_KEYS.PASSWORDS, {});
         const savedLoggedIn = await getPersistentItem<boolean>('classhub_is_logged_in', false);
+        // Clear any legacy persisted admin tokens so admin Bearer tokens stay strictly in memory
+        setPersistentItem('classhub_admin_token', null);
+        setPersistentItem('classhub_admin_session', null);
 
         // A. Load from client storage (IndexedDB / localStorage)
         const localRecords = await getPersistentItem<TestRecord[]>(STORAGE_KEYS.TEST_RECORDS, INITIAL_TEST_RECORDS);
@@ -612,9 +632,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         if (isMounted) {
           setStudents(mergedStudents);
-          setCurrentStudentNum(savedNum);
+          setCurrentStudentNum(savedNum === 999 ? 1 : savedNum);
           setPasswords(mergedPasses);
-          setIsLoggedIn(savedLoggedIn);
+          setAdminToken(null);
+          setAdminSession(null);
+          setIsLoggedIn(savedNum === 999 ? false : savedLoggedIn);
           setDeletedTestTitles(mergedDeletedTitles);
           setPersistentItem(STORAGE_KEYS.DELETED_TEST_TITLES, mergedDeletedTitles);
           setTestRecords(mergedRecords);
@@ -906,11 +928,19 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [currentStudentNum]);
 
-  // Real-time Firestore subscriptions strictly limited to TOP-N anonymous leaderboards
+  const isActiveTestPublished = useMemo(() => {
+    if (!activeTestTitle) return false;
+    const matched = periodicTests.find((p) => p.title.trim() === activeTestTitle.trim());
+    return Boolean(matched?.isPublished);
+  }, [periodicTests, activeTestTitle]);
+
+  // Real-time Firestore subscriptions strictly limited to TOP-N anonymous leaderboards (ONLY when published)
   useEffect(() => {
     setCloudTopRankings([]);
     setCloudTopGrowthRankings([]);
-    if (!activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle)) return;
+    if (!activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle) || !isActiveTestPublished) {
+      return;
+    }
 
     const unsubRank = subscribeToPublicTopLeaderboard(
       activeTestTitle,
@@ -931,7 +961,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       unsubRank();
       unsubGrowth();
     };
-  }, [activeTestTitle]);
+  }, [activeTestTitle, isActiveTestPublished]);
 
   // Real-time Firestore subscription for Forum Posts
   useEffect(() => {
@@ -1074,10 +1104,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [customSubjects]);
 
-  // Current logged in student object
-  const currentStudent = useMemo(() => {
+  // Current logged in student or admin object
+  const isAdmin = useMemo(() => {
+    if (adminSession) return true;
+    const found = students.find((s) => s.attendanceNumber === currentStudentNum);
+    return found?.role === 'admin';
+  }, [adminSession, students, currentStudentNum]);
+
+  const currentStudent = useMemo((): Student | null => {
+    if (adminSession) {
+      return {
+        attendanceNumber: 999,
+        nickname: adminSession.nickname || 'クラス管理者',
+        avatarColor: '#1c603a',
+        role: 'admin',
+      };
+    }
     return students.find((s) => s.attendanceNumber === currentStudentNum) || null;
-  }, [students, currentStudentNum]);
+  }, [adminSession, students, currentStudentNum]);
 
   // Navigation State
   const [currentTab, setCurrentTabState] = useState<AppTab>(() => {
@@ -1096,13 +1140,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   useEffect(() => {
-    // 1. If page was opened directly at a path ending with /edit (e.g. /1-8_study/edit) without hash,
-    // normalize URL to /1-8_study/#/edit to ensure refreshes and subsequent subpage loads never 404
+    // 1. If page was opened directly at /edit or /admin without hash,
+    // normalize URL to #/edit or #/admin so refreshes never 404
     if (typeof window !== 'undefined') {
       const cleanPath = window.location.pathname.replace(/\/+$/, '');
       if (cleanPath.endsWith('/edit') && !window.location.hash) {
         const base = getAppBasePath();
         window.history.replaceState({ tab: 'edit' }, '', `${base}#/edit`);
+      } else if (cleanPath.endsWith('/admin') && !window.location.hash) {
+        const base = getAppBasePath();
+        window.history.replaceState({ tab: 'admin' }, '', `${base}#/admin`);
       }
     }
 
@@ -1127,7 +1174,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const login = (attendanceNumber: number, password?: string) => {
     const student = students.find((s) => s.attendanceNumber === attendanceNumber);
-    if (!student) {
+    if (!student || student.role === 'admin') {
       return { success: false, error: '指定された出席番号またはアカウントが存在しません' };
     }
 
@@ -1136,13 +1183,102 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return { success: false, error: 'パスワードが正しくありません。（初期パスワード: 0000）' };
     }
 
+    setAdminToken(null);
+    setAdminSession(null);
     setCurrentStudentNum(attendanceNumber);
     setIsLoggedIn(true);
     return { success: true };
   };
 
+  const fetchAdminStatus = async (): Promise<{ configured: boolean }> => {
+    if (isStaticDeployment()) {
+      return { configured: true };
+    }
+    try {
+      const res = await fetch('/api/admin/status');
+      if (res.ok) {
+        const data = await res.json();
+        return { configured: Boolean(data?.configured) };
+      }
+    } catch {
+      // ignore
+    }
+    return { configured: true };
+  };
+
+  const applyAdminSession = (token: string, nickname = 'クラス管理者') => {
+    setAdminToken(token);
+    setAdminSession({ nickname });
+    setCurrentStudentNum(999);
+    setIsLoggedIn(true);
+    setCurrentTab('admin');
+  };
+
+  const loginAdmin = async (
+    password: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const trimmedPass = password.trim();
+    if (!trimmedPass) {
+      return { success: false, error: '管理者パスワードを入力してください。' };
+    }
+
+    if (isStaticDeployment()) {
+      return { success: false, error: '管理者認証サーバーに接続できません。' };
+    }
+
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: trimmedPass }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.token) {
+        return { success: false, error: data?.error || '管理者パスワードが正しくありません。' };
+      }
+      applyAdminSession(data.token, data.admin?.nickname);
+      return { success: true };
+    } catch {
+      return { success: false, error: 'サーバー通信エラーが発生しました。' };
+    }
+  };
+
+  const setupAdmin = async (
+    password: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const trimmedPass = password.trim();
+    if (trimmedPass.length < 6) {
+      return { success: false, error: 'パスワードは6文字以上で設定してください。' };
+    }
+
+    try {
+      const res = await fetch('/api/admin/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: trimmedPass }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.token) {
+        return { success: false, error: data?.error || '管理者パスワードの設定に失敗しました。' };
+      }
+      applyAdminSession(data.token, data.admin?.nickname);
+      return { success: true };
+    } catch {
+      return { success: false, error: 'サーバー通信エラーが発生しました。' };
+    }
+  };
+
   const logout = () => {
     setIsLoggedIn(false);
+    setAdminToken(null);
+    setAdminSession(null);
+    setAdminTests([]);
+    if (currentStudentNum === 999) {
+      setCurrentStudentNum(1);
+    }
+    if (currentTab === 'admin' || currentTab === 'edit') {
+      setCurrentTab('portal');
+    }
   };
 
   const switchStudentDemo = (attendanceNumber: number) => {
@@ -1305,9 +1441,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   }, [testRecords, currentStudentNum]);
 
-  // Fetch server-side rank standing & participant count (never downloads other students' scores)
+  // Fetch server-side rank standing & participant count ONLY when activeTestTitle is published
   useEffect(() => {
-    if (!activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle)) {
+    if (!activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle) || !isActiveTestPublished) {
       setServerStandingCounts({
         totalParticipants: 0,
         myRank: null,
@@ -1349,6 +1485,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
 
+      if (serverRes && serverRes.isPublished === false) {
+        setServerStandingCounts({
+          totalParticipants: 0,
+          myRank: null,
+          growthRank: null,
+          serverTopRankings: [],
+          serverTopGrowthRankings: [],
+        });
+        return;
+      }
+
       const serverTotal = Number(serverRes?.totalParticipants) || 0;
       const serverMyRank =
         typeof serverRes?.myStanding?.myRank === 'number' ? serverRes.myStanding.myRank : null;
@@ -1384,7 +1531,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => {
       cancelled = true;
     };
-  }, [activeTestTitle, currentStudentNum, myActiveTestRecord, myActiveGrowth, standingRefreshTick]);
+  }, [activeTestTitle, isActiveTestPublished, currentStudentNum, myActiveTestRecord, myActiveGrowth, standingRefreshTick]);
 
   const saveMyScore = (
     testTitle: string,
@@ -1511,8 +1658,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [isStorageHydrated, availableTestTitles, activeTestTitle]);
 
-  // Anonymous TOP-N Rankings (strictly <= PUBLIC_TOP_LIMIT; 6th+ never queried or stored)
+  // Anonymous TOP-N Rankings (strictly <= PUBLIC_TOP_LIMIT; empty when unpublished)
   const anonymousRankings = useMemo((): AnonymousRankItem[] => {
+    if (!isActiveTestPublished) return [];
     if (cloudTopRankings.length > 0) {
       return limitTopRankings(cloudTopRankings, PUBLIC_TOP_LIMIT);
     }
@@ -1535,10 +1683,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ];
     }
     return [];
-  }, [cloudTopRankings, serverStandingCounts.serverTopRankings, myActiveTestRecord]);
+  }, [isActiveTestPublished, cloudTopRankings, serverStandingCounts.serverTopRankings, myActiveTestRecord]);
 
-  // Anonymous TOP-N Growth Rankings (strictly <= PUBLIC_TOP_LIMIT)
+  // Anonymous TOP-N Growth Rankings (strictly <= PUBLIC_TOP_LIMIT; empty when unpublished)
   const anonymousGrowthRankings = useMemo((): AnonymousGrowthItem[] => {
+    if (!isActiveTestPublished) return [];
     if (cloudTopGrowthRankings.length > 0) {
       return limitTopGrowthRankings(cloudTopGrowthRankings, PUBLIC_TOP_LIMIT);
     }
@@ -1554,32 +1703,58 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ];
     }
     return [];
-  }, [cloudTopGrowthRankings, serverStandingCounts.serverTopGrowthRankings, myActiveGrowth]);
+  }, [isActiveTestPublished, cloudTopGrowthRankings, serverStandingCounts.serverTopGrowthRankings, myActiveGrowth]);
 
-  // TOP-N Summary for TAB 2 (never computed from lower-tier student records)
+  // TOP-N Summary for TAB 2 (never computed from lower-tier or unpublished student records)
   const topScoreSummary = useMemo((): TopScoreSummary | null => {
+    if (!isActiveTestPublished) return null;
     return calculateTopScoreSummary(anonymousRankings, PUBLIC_TOP_LIMIT);
-  }, [anonymousRankings]);
+  }, [isActiveTestPublished, anonymousRankings]);
 
-  // Personal Standing (Private to logged-in student only; rank/counts computed server-side)
+  // Personal Standing (Private to logged-in student only; rank/counts hidden while unpublished)
   const personalStanding = useMemo((): PersonalStanding => {
     if (!myActiveTestRecord) {
       return {
         studentNumber: currentStudentNum,
         totalScore: 0,
         rank: 0,
-        totalParticipants: serverStandingCounts.totalParticipants,
-        classMax: topScoreSummary?.topMaxScore,
-        classMaxTotal: topScoreSummary?.topMaxTotal,
+        totalParticipants: isActiveTestPublished ? serverStandingCounts.totalParticipants : 0,
+        classMax: isActiveTestPublished ? topScoreSummary?.topMaxScore : undefined,
+        classMaxTotal: isActiveTestPublished ? topScoreSummary?.topMaxTotal : undefined,
       };
     }
 
     const myMax = getRecordMaxScore(myActiveTestRecord);
     const myRate = calcRatePercent(myActiveTestRecord.totalScore, myMax);
     const subjectCount =
-      serverStandingCounts.serverSubjectCount ?? getRecordSubjectCount(myActiveTestRecord);
+      (isActiveTestPublished ? serverStandingCounts.serverSubjectCount : null) ??
+      getRecordSubjectCount(myActiveTestRecord);
     const averageScore =
-      serverStandingCounts.serverAverageScore ?? getRecordSubjectAverage(myActiveTestRecord);
+      (isActiveTestPublished ? serverStandingCounts.serverAverageScore : null) ??
+      getRecordSubjectAverage(myActiveTestRecord);
+
+    const growthRateDelta =
+      myActiveGrowth?.rateDelta ??
+      (isActiveTestPublished ? serverStandingCounts.serverGrowthRateDelta : null) ??
+      0;
+    const baselineTestTitle = myActiveGrowth?.baselineTestTitle ?? undefined;
+
+    if (!isActiveTestPublished) {
+      return {
+        studentNumber: currentStudentNum,
+        totalScore: myActiveTestRecord.totalScore,
+        totalMaxScore: myMax,
+        scoreRate: myRate,
+        subjectCount,
+        averageScore,
+        rank: 0,
+        totalParticipants: 0,
+        growthRateDelta,
+        growthRank: undefined,
+        baselineTestTitle,
+      };
+    }
+
     const totalParticipants = Math.max(
       serverStandingCounts.totalParticipants,
       anonymousRankings.length,
@@ -1599,10 +1774,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         resolvedRank = 1;
       }
     }
-
-    const growthRateDelta =
-      myActiveGrowth?.rateDelta ?? serverStandingCounts.serverGrowthRateDelta ?? 0;
-    const baselineTestTitle = myActiveGrowth?.baselineTestTitle ?? undefined;
 
     let resolvedGrowthRank = serverStandingCounts.growthRank ?? undefined;
     if (!resolvedGrowthRank) {
@@ -1634,6 +1805,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       baselineTestTitle,
     };
   }, [
+    isActiveTestPublished,
     currentStudentNum,
     myActiveTestRecord,
     myActiveGrowth,
@@ -2105,12 +2277,105 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   };
 
-  // Editing functions for /edit
+  // Admin: Refresh test summaries (submission counts & publication state)
+  const refreshAdminTests = async () => {
+    if (!isAdmin) {
+      setAdminTests([]);
+      return;
+    }
+
+    const deletedSet = new Set(deletedTestTitlesRef.current);
+    const mergedMap = new Map<string, AdminTestSummary>();
+
+    periodicTests.forEach((p) => {
+      const title = (p.title || '').trim();
+      if (!title || deletedSet.has(title)) return;
+      mergedMap.set(title, {
+        id: p.id,
+        title,
+        date: p.date || '',
+        isPublished: Boolean(p.isPublished),
+        submittedCount: 0,
+        createdAt: p.createdAt,
+        hasSchedule: true,
+      });
+    });
+
+    availableTestTitles.forEach((rawTitle) => {
+      const title = rawTitle.trim();
+      if (!title || deletedSet.has(title) || mergedMap.has(title)) return;
+      mergedMap.set(title, {
+        id: `record-only-${title}`,
+        title,
+        date: '',
+        isPublished: false,
+        submittedCount: 0,
+        hasSchedule: false,
+      });
+    });
+
+    if (!isStaticDeployment() && adminToken) {
+      try {
+        const res = await fetch('/api/admin/tests', {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.tests)) {
+            data.tests.forEach((item: AdminTestSummary) => {
+              const title = (item?.title || '').trim();
+              if (!title || deletedSet.has(title)) return;
+              const existing = mergedMap.get(title);
+              mergedMap.set(title, {
+                id: item.id || existing?.id || `record-only-${title}`,
+                title,
+                date: item.date || existing?.date || '',
+                isPublished: Boolean(existing ? existing.isPublished || item.isPublished : item.isPublished),
+                submittedCount: Math.max(existing?.submittedCount || 0, Number(item.submittedCount) || 0),
+                createdAt: item.createdAt || existing?.createdAt,
+                hasSchedule: Boolean(item.hasSchedule ?? existing?.hasSchedule),
+              });
+            });
+          }
+        }
+      } catch (e) {
+        console.warn('Admin tests server fetch notice:', e);
+      }
+    }
+
+    try {
+      const titles = Array.from(mergedMap.keys());
+      const cloudCounts = await fetchTestSubmissionCountsFromCloud(titles);
+      titles.forEach((title) => {
+        const current = mergedMap.get(title);
+        if (current) {
+          mergedMap.set(title, {
+            ...current,
+            submittedCount: Math.max(current.submittedCount, cloudCounts[title] || 0),
+          });
+        }
+      });
+    } catch (e) {
+      console.warn('Admin Firestore count notice:', e);
+    }
+
+    const sorted = Array.from(mergedMap.values()).sort((a, b) =>
+      (a.date || '9999-99-99').localeCompare(b.date || '9999-99-99')
+    );
+    setAdminTests(sorted);
+  };
+
+  useEffect(() => {
+    if (isAdmin && isStorageHydrated) {
+      refreshAdminTests();
+    }
+  }, [isAdmin, isStorageHydrated, periodicTests.length, availableTestTitles.length]);
+
+  // Editing functions for /admin & /edit (newly created tests default to isPublished: false)
   const addPeriodicTest = async (title: string, date: string) => {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) return;
 
-    // Clear any prior deleted tombstone for this test title
     deletedTestTitlesRef.current.delete(trimmedTitle);
     setDeletedTestTitles((prev) => {
       const next = prev.filter((t) => t !== trimmedTitle);
@@ -2125,6 +2390,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       id: existing ? existing.id : `periodic-${Date.now()}`,
       title: trimmedTitle,
       date: date || '',
+      isPublished: existing ? Boolean(existing.isPublished) : false,
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
 
@@ -2144,20 +2410,161 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       console.warn('Periodic test cloud save notice:', e);
     }
 
-    if (!isStaticDeployment()) {
+    if (!isStaticDeployment() && adminToken) {
       try {
-        await fetch('/api/data/sync', {
+        await fetch('/api/admin/tests', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            restoredTestTitle: trimmedTitle,
-            periodicTests: nextSchedules.length > 0 ? nextSchedules : [schedule],
-          }),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify(schedule),
         });
       } catch (e) {
-        console.warn('Periodic test server sync notice:', e);
+        console.warn('Periodic test server save notice:', e);
       }
     }
+    await refreshAdminTests();
+  };
+
+  const updatePeriodicTest = async (
+    testId: string,
+    oldTitle: string,
+    newTitle: string,
+    newDate: string
+  ) => {
+    const trimmedOld = oldTitle.trim();
+    const trimmedNew = newTitle.trim();
+    if (!trimmedNew) return;
+
+    const existing = periodicTests.find(
+      (p) => p.id === testId || (trimmedOld && p.title.trim() === trimmedOld)
+    );
+    const currentPublished = Boolean(existing?.isPublished);
+    const resolvedId =
+      testId && !testId.startsWith('record-only-')
+        ? testId
+        : existing?.id || `periodic-${Date.now()}`;
+
+    const updatedSchedule: PeriodicTestSchedule = {
+      id: resolvedId,
+      title: trimmedNew,
+      date: newDate || '',
+      isPublished: currentPublished,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+    };
+
+    deletedTestTitlesRef.current.delete(trimmedNew);
+    setDeletedTestTitles((prev) => prev.filter((t) => t !== trimmedNew));
+
+    setPeriodicTests((prev) => {
+      const next = [
+        ...prev.filter(
+          (p) => p.id !== resolvedId && p.title.trim() !== trimmedOld && p.title.trim() !== trimmedNew
+        ),
+        updatedSchedule,
+      ].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+      setPersistentItem(STORAGE_KEYS.PERIODIC_TESTS, next);
+      return next;
+    });
+
+    if (trimmedOld && trimmedOld !== trimmedNew) {
+      setTestRecords((prev) => {
+        const next = prev.map((r) =>
+          r.testTitle.trim() === trimmedOld
+            ? { ...r, testTitle: trimmedNew, testDate: newDate || r.testDate }
+            : r
+        );
+        setPersistentItem(
+          STORAGE_KEYS.TEST_RECORDS,
+          next.filter((r) => r.studentNumber === currentStudentNum)
+        );
+        return next;
+      });
+      setLeaderboardTestTitles((prev) =>
+        prev.map((t) => (t.trim() === trimmedOld ? trimmedNew : t))
+      );
+      if (activeTestTitle === trimmedOld) {
+        setActiveTestTitle(trimmedNew);
+      }
+    }
+
+    await clearDeletedTestTombstone(trimmedNew);
+    await renamePeriodicTestInCloud(resolvedId, trimmedOld, trimmedNew, newDate, currentPublished);
+
+    if (!isStaticDeployment() && adminToken) {
+      await fetch('/api/admin/tests', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          id: resolvedId,
+          title: trimmedNew,
+          oldTitle: trimmedOld,
+          date: newDate,
+          isPublished: currentPublished,
+        }),
+      });
+    }
+    await refreshAdminTests();
+  };
+
+  const togglePeriodicTestPublish = async (
+    testId: string,
+    title: string,
+    isPublished: boolean,
+    date = ''
+  ) => {
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) return;
+
+    const existing = periodicTests.find(
+      (p) => (testId && p.id === testId) || p.title.trim() === trimmedTitle
+    );
+    const resolvedId =
+      existing?.id ||
+      (testId && !testId.startsWith('record-only-') ? testId : `periodic-${Date.now()}`);
+    const resolvedDate = date || existing?.date || '';
+
+    const updatedSchedule: PeriodicTestSchedule = {
+      id: resolvedId,
+      title: trimmedTitle,
+      date: resolvedDate,
+      isPublished: Boolean(isPublished),
+      createdAt: existing?.createdAt || new Date().toISOString(),
+    };
+
+    setPeriodicTests((prev) => {
+      const next = [
+        ...prev.filter((p) => p.id !== resolvedId && p.title.trim() !== trimmedTitle),
+        updatedSchedule,
+      ].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+      setPersistentItem(STORAGE_KEYS.PERIODIC_TESTS, next);
+      return next;
+    });
+
+    await setPeriodicTestPublishedInCloud(resolvedId, trimmedTitle, Boolean(isPublished), resolvedDate);
+
+    if (!isStaticDeployment() && adminToken) {
+      await fetch('/api/admin/tests/publish', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          testId: resolvedId,
+          title: trimmedTitle,
+          date: resolvedDate,
+          isPublished: Boolean(isPublished),
+        }),
+      });
+    }
+
+    setStandingRefreshTick((t) => t + 1);
+    await refreshAdminTests();
   };
 
   const deletePeriodicTest = async (testId: string, testTitle?: string) => {
@@ -2220,18 +2627,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setCloudSyncError(cloudError.message || 'テストおよび関連成績データの削除に失敗しました');
     }
 
-    if (!isStaticDeployment()) {
+    if (!isStaticDeployment() && adminToken) {
       try {
         const params = new URLSearchParams();
         if (targetTitle) params.set('title', targetTitle);
         if (targetId) params.set('testId', targetId);
         await fetch(`/api/data/tests?${params.toString()}`, {
           method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` },
         });
       } catch (e) {
         console.warn('Server test cascade delete notice:', e);
       }
     }
+
+    await refreshAdminTests();
 
     if (cloudError) {
       throw cloudError;
@@ -2480,12 +2890,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
       }
 
-      // Sync to server storage if backend exists
-      if (!isStaticDeployment()) {
+      // Sync to server storage if backend exists (admin-authenticated)
+      if (!isStaticDeployment() && adminToken) {
         try {
           await fetch('/api/data/restore', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${adminToken}`,
+            },
             body: JSON.stringify(parsed),
           });
         } catch (e) {
@@ -2506,7 +2919,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         currentStudent,
         currentStudentNum,
         isLoggedIn,
+        isAdmin,
         login,
+        loginAdmin,
+        setupAdmin,
+        fetchAdminStatus,
         logout,
         updateNickname,
         updatePassword,
@@ -2516,12 +2933,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         addCustomSubject,
         deleteCustomSubject,
         testRecords,
+        myAllRecords,
         periodicTests,
         availableTestTitles,
         activeTestTitle,
         setActiveTestTitle,
+        isActiveTestPublished,
+        adminTests,
+        refreshAdminTests,
         saveMyScore,
         addPeriodicTest,
+        updatePeriodicTest,
+        togglePeriodicTestPublish,
         deletePeriodicTest,
         anonymousRankings,
         anonymousGrowthRankings,

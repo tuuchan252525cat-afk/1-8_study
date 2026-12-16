@@ -231,6 +231,54 @@ export function calculateLowestAverageRateDelta<T extends RecordLike>(
 }
 
 /**
+ * Returns all other test records belonging to the student excluding `targetRecord`.
+ */
+export function getComparableBaselineRecords<T extends RecordLike>(
+  targetRecord: T | null | undefined,
+  allStudentRecords: T[]
+): T[] {
+  if (!targetRecord || !allStudentRecords || allStudentRecords.length === 0) return [];
+  return allStudentRecords.filter((rec) => {
+    if (rec === targetRecord) return false;
+    if (rec.id && targetRecord.id && rec.id === targetRecord.id) return false;
+    if (rec.testTitle && targetRecord.testTitle && rec.testTitle === targetRecord.testTitle) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Picks the default comparison baseline among a student's OTHER test records
+ * (lowest all-subject average score among comparable tests, or null if none exist).
+ */
+export function getDefaultComparableBaselineRecord<T extends RecordLike>(
+  targetRecord: T | null | undefined,
+  allStudentRecords: T[]
+): T | null {
+  const others = getComparableBaselineRecords(targetRecord, allStudentRecords);
+  if (others.length === 0) return null;
+  return findLowestAverageBaselineRecord(others);
+}
+
+/**
+ * Calculates total score-rate delta (targetRate% - baselineRate%) against an explicit baseline record.
+ * Returns null if baselineRecord is missing.
+ */
+export function calculateRateDeltaAgainstBaseline<T extends RecordLike>(
+  targetRecord: T | null | undefined,
+  baselineRecord: T | null | undefined
+): number | null {
+  if (!targetRecord || !baselineRecord) return null;
+  const currMax = Math.max(1, resolveRecordMaxScore(targetRecord));
+  const baseMax = Math.max(1, resolveRecordMaxScore(baselineRecord));
+  const currRate = (targetRecord.totalScore / currMax) * 100;
+  const baseRate = (baselineRecord.totalScore / baseMax) * 100;
+  const rounded = Math.round((currRate - baseRate) * 10) / 10;
+  return Object.is(rounded, -0) || Math.abs(rounded) < 0.05 ? 0 : rounded;
+}
+
+/**
  * Restricts a public ranking list strictly to TOP-N (rank <= limit, max `limit` items).
  */
 export function limitTopRankings(

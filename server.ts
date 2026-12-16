@@ -1,7 +1,8 @@
-import express from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 
@@ -16,10 +17,22 @@ const PORT = 3000;
 
 app.use(express.json({ limit: '50mb' }));
 
-// Enable CORS and explicitly allow all standard HTTP methods to prevent 405 Method Not Allowed
+// Same-origin CORS handling (avoid wildcard CORS on authenticated admin endpoints)
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, HEAD');
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (origin && host) {
+    try {
+      const originUrl = new URL(origin);
+      if (originUrl.host === host) {
+        res.header('Access-Control-Allow-Origin', origin);
+        res.header('Vary', 'Origin');
+      }
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
@@ -274,6 +287,7 @@ ${textPrompt ? `【問題文・補足指示】:\n${textPrompt}` : ''}
 // ==========================================
 const DATA_DIR = path.join(__dirname, 'server_data');
 const DATA_FILE = path.join(DATA_DIR, 'app_storage.json');
+const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin_auth.json');
 
 try {
   if (!fs.existsSync(DATA_DIR)) {
@@ -281,6 +295,127 @@ try {
   }
 } catch (e) {
   console.warn('Could not create server_data directory:', e);
+}
+
+interface StoredAdminAuth {
+  email?: string;
+  passwordSalt?: string;
+  passwordHash?: string;
+  sessionSecret?: string;
+  updatedAt?: string;
+}
+
+function loadStoredAdminAuth(): StoredAdminAuth {
+  try {
+    if (fs.existsSync(ADMIN_AUTH_FILE)) {
+      const raw = fs.readFileSync(ADMIN_AUTH_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    }
+  } catch (e) {
+    console.warn('Could not read admin_auth.json:', e);
+  }
+  return {};
+}
+
+function saveStoredAdminAuth(patch: Partial<StoredAdminAuth>): StoredAdminAuth {
+  const current = loadStoredAdminAuth();
+  const next: StoredAdminAuth = {
+    ...current,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(next, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('Could not write admin_auth.json:', e);
+  }
+  return next;
+}
+
+let cachedSessionSecret: string | null = null;
+function getAdminSessionSecret(): string {
+  if (process.env.ADMIN_SESSION_SECRET) {
+    return process.env.ADMIN_SESSION_SECRET;
+  }
+  if (cachedSessionSecret) return cachedSessionSecret;
+  const stored = loadStoredAdminAuth();
+  if (stored.sessionSecret) {
+    cachedSessionSecret = stored.sessionSecret;
+    return cachedSessionSecret;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  cachedSessionSecret = generated;
+  saveStoredAdminAuth({ sessionSecret: generated });
+  return generated;
+}
+
+function getEnvAdminPassword(): string {
+  return (process.env.ADMIN_PASSWORD || '').trim();
+}
+
+function hashPasswordScrypt(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf-8');
+  const bufB = Buffer.from(b, 'utf-8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function createAdminToken(): string {
+  const payloadObj = {
+    role: 'admin',
+    exp: Date.now() + 24 * 60 * 60 * 1000,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf-8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getAdminSessionSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifyAdminToken(token: string): { role: 'admin' } | null {
+  if (!token || !token.includes('.')) return null;
+  const [payloadB64, sig] = token.split('.');
+  if (!payloadB64 || !sig) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getAdminSessionSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  if (!safeEqualStrings(sig, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+    if (
+      parsed &&
+      parsed.role === 'admin' &&
+      typeof parsed.exp === 'number' &&
+      parsed.exp > Date.now()
+    ) {
+      return { role: 'admin' };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+interface AdminRequest extends Request {
+  adminUser?: { role: 'admin' };
+}
+
+function requireAdmin(req: AdminRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const verified = verifyAdminToken(bearer);
+  if (!verified) {
+    return res.status(401).json({ error: '管理者認証が必要です。再度ログインしてください。' });
+  }
+  req.adminUser = verified;
+  next();
 }
 
 interface ServerData {
@@ -444,6 +579,235 @@ function findServerLowestAverageBaseline(records: any[]): any | null {
   return best;
 }
 
+// Admin Auth Endpoints (Password-only)
+app.get('/api/admin/status', (_req, res) => {
+  const envPassword = getEnvAdminPassword();
+  const stored = loadStoredAdminAuth();
+  const hasStoredAdmin = Boolean(stored.passwordHash && stored.passwordSalt);
+  res.json({
+    configured: Boolean(envPassword || hasStoredAdmin),
+    hasEnvAdmin: Boolean(envPassword),
+    hasStoredAdmin,
+  });
+});
+
+app.post('/api/admin/setup', (req, res) => {
+  const envPassword = getEnvAdminPassword();
+  const stored = loadStoredAdminAuth();
+  if (envPassword || (stored.passwordHash && stored.passwordSalt)) {
+    return res.status(403).json({ error: '管理者パスワードは既に設定済みです。ログインしてください。' });
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+  if (password.length < 6) {
+    return res.status(400).json({ error: 'パスワードは6文字以上で設定してください。' });
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = hashPasswordScrypt(password, salt);
+  saveStoredAdminAuth({
+    passwordSalt: salt,
+    passwordHash: hash,
+  });
+  const token = createAdminToken();
+  return res.json({
+    token,
+    admin: {
+      role: 'admin',
+      nickname: 'クラス管理者',
+    },
+  });
+});
+
+app.post('/api/admin/login', (req, res) => {
+  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+  if (!password) {
+    return res.status(400).json({ error: '管理者パスワードを入力してください。' });
+  }
+
+  const envPassword = getEnvAdminPassword();
+  if (envPassword) {
+    if (safeEqualStrings(password, envPassword)) {
+      const token = createAdminToken();
+      return res.json({
+        token,
+        admin: {
+          role: 'admin',
+          nickname: 'クラス管理者',
+        },
+      });
+    }
+    return res.status(401).json({ error: '管理者パスワードが正しくありません。' });
+  }
+
+  const stored = loadStoredAdminAuth();
+  if (stored.passwordSalt && stored.passwordHash) {
+    const candidateHash = hashPasswordScrypt(password, stored.passwordSalt);
+    if (safeEqualStrings(candidateHash, stored.passwordHash)) {
+      const token = createAdminToken();
+      return res.json({
+        token,
+        admin: {
+          role: 'admin',
+          nickname: 'クラス管理者',
+        },
+      });
+    }
+  }
+
+  return res.status(401).json({ error: '管理者パスワードが正しくありません。' });
+});
+
+app.get('/api/admin/verify', requireAdmin, (_req: AdminRequest, res) => {
+  res.json({
+    valid: true,
+    admin: {
+      role: 'admin',
+      nickname: 'クラス管理者',
+    },
+  });
+});
+
+// Admin Test Schedule & Publication Management Endpoints
+app.get('/api/admin/tests', requireAdmin, (_req, res) => {
+  const data = loadServerStorage();
+  const deletedSet = new Set(data.deletedTestTitles || []);
+  const countsByTitle = new Map<string, number>();
+  (data.testRecords || []).forEach((r: any) => {
+    const title = typeof r?.testTitle === 'string' ? r.testTitle.trim() : '';
+    if (title && !deletedSet.has(title)) {
+      countsByTitle.set(title, (countsByTitle.get(title) || 0) + 1);
+    }
+  });
+
+  const testMap = new Map<string, any>();
+  (data.periodicTests || []).forEach((p: any) => {
+    const title = typeof p?.title === 'string' ? p.title.trim() : '';
+    if (!title || deletedSet.has(title)) return;
+    testMap.set(title, {
+      id: p.id,
+      title,
+      date: p.date || '',
+      isPublished: Boolean(p.isPublished),
+      submittedCount: countsByTitle.get(title) || 0,
+      createdAt: p.createdAt,
+      hasSchedule: true,
+    });
+  });
+
+  countsByTitle.forEach((count, title) => {
+    if (!testMap.has(title)) {
+      testMap.set(title, {
+        id: `record-only-${title}`,
+        title,
+        date: '',
+        isPublished: false,
+        submittedCount: count,
+        hasSchedule: false,
+      });
+    }
+  });
+
+  const tests = Array.from(testMap.values()).sort((a, b) =>
+    (a.date || '9999-99-99').localeCompare(b.date || '9999-99-99')
+  );
+  res.json({ tests });
+});
+
+app.post('/api/admin/tests', requireAdmin, (req, res) => {
+  try {
+    const id = typeof req.body?.id === 'string' && req.body.id.trim() ? req.body.id.trim() : `periodic-${Date.now()}`;
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const oldTitle = typeof req.body?.oldTitle === 'string' ? req.body.oldTitle.trim() : '';
+    const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
+    const requestedPublished = typeof req.body?.isPublished === 'boolean' ? req.body.isPublished : undefined;
+
+    if (!title) {
+      return res.status(400).json({ error: 'テスト名を入力してください。' });
+    }
+
+    const current = loadServerStorage();
+    const deletedSet = new Set(current.deletedTestTitles || []);
+    deletedSet.delete(title);
+
+    const existing = (current.periodicTests || []).find(
+      (p: any) => p.id === id || (oldTitle && p.title === oldTitle) || p.title === title
+    );
+
+    const nextSchedule = {
+      id: existing?.id || id,
+      title,
+      date,
+      isPublished: requestedPublished !== undefined ? requestedPublished : Boolean(existing?.isPublished),
+      createdAt: existing?.createdAt || new Date().toISOString(),
+    };
+
+    const nextPeriodicTests = [
+      ...(current.periodicTests || []).filter(
+        (p: any) => p.id !== nextSchedule.id && p.title !== title && (!oldTitle || p.title !== oldTitle)
+      ),
+      nextSchedule,
+    ].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+    let nextTestRecords = current.testRecords || [];
+    if (oldTitle && oldTitle !== title) {
+      nextTestRecords = nextTestRecords.map((r: any) =>
+        r?.testTitle === oldTitle
+          ? { ...r, testTitle: title, testDate: date || r.testDate, updatedAt: new Date().toISOString() }
+          : r
+      );
+    }
+
+    saveServerStorage({
+      periodicTests: nextPeriodicTests,
+      testRecords: nextTestRecords,
+      deletedTestTitles: Array.from(deletedSet),
+    });
+
+    res.json({ success: true, test: nextSchedule });
+  } catch (err: any) {
+    res.status(500).json({ error: 'テスト日程の保存に失敗しました', message: err.message });
+  }
+});
+
+app.patch('/api/admin/tests/publish', requireAdmin, (req, res) => {
+  try {
+    const testId = typeof req.body?.testId === 'string' ? req.body.testId.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
+    const isPublished = Boolean(req.body?.isPublished);
+
+    if (!testId && !title) {
+      return res.status(400).json({ error: '対象のテストが指定されていません。' });
+    }
+
+    const current = loadServerStorage();
+    const existing = (current.periodicTests || []).find(
+      (p: any) => (testId && p.id === testId) || (title && p.title === title)
+    );
+
+    const updatedSchedule = existing
+      ? { ...existing, isPublished }
+      : {
+          id: testId && !testId.startsWith('record-only-') ? testId : `periodic-${Date.now()}`,
+          title,
+          date,
+          isPublished,
+          createdAt: new Date().toISOString(),
+        };
+
+    const nextPeriodicTests = [
+      ...(current.periodicTests || []).filter(
+        (p: any) => p.id !== updatedSchedule.id && (!updatedSchedule.title || p.title !== updatedSchedule.title)
+      ),
+      updatedSchedule,
+    ].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+    saveServerStorage({ periodicTests: nextPeriodicTests });
+    res.json({ success: true, test: updatedSchedule });
+  } catch (err: any) {
+    res.status(500).json({ error: '公開設定の更新に失敗しました', message: err.message });
+  }
+});
+
 // 1. Get server-persisted data (testRecords strictly scoped to requesting studentNumber)
 app.get('/api/data', (req, res) => {
   const data = loadServerStorage();
@@ -481,6 +845,23 @@ app.get('/api/data/rankings', (req, res) => {
     if (!testTitle || deletedSet.has(testTitle)) {
       return res.json({
         testTitles,
+        isPublished: false,
+        topRankings: [],
+        topGrowthRankings: [],
+        totalParticipants: 0,
+        myStanding: null,
+      });
+    }
+
+    const schedule = (data.periodicTests || []).find(
+      (p: any) => typeof p?.title === 'string' && p.title.trim() === testTitle
+    );
+    const isPublished = Boolean(schedule?.isPublished);
+
+    if (!isPublished) {
+      return res.json({
+        testTitles,
+        isPublished: false,
         topRankings: [],
         topGrowthRankings: [],
         totalParticipants: 0,
@@ -609,6 +990,7 @@ app.get('/api/data/rankings', (req, res) => {
 
     res.json({
       testTitles,
+      isPublished: true,
       topRankings,
       topGrowthRankings,
       totalParticipants: scored.length,
@@ -659,13 +1041,21 @@ app.post('/api/data/sync', (req, res) => {
     (clientData.quizzes || []).forEach((q) => { if (q?.id) quizzesMap.set(q.id, q); });
     const mergedQuizzes = Array.from(quizzesMap.values());
 
-    // Union merge periodic tests (excluding deleted)
+    // Union merge periodic tests (excluding deleted; preserve existing server isPublished flag)
     const periodicMap = new Map<string, any>();
     (serverData.periodicTests || []).forEach((p) => {
-      if (p?.id && p?.title && !deletedSet.has(p.title)) periodicMap.set(p.id, p);
+      if (p?.id && p?.title && !deletedSet.has(p.title)) {
+        periodicMap.set(p.id, { ...p, isPublished: Boolean(p.isPublished) });
+      }
     });
     (clientData.periodicTests || []).forEach((p) => {
-      if (p?.id && p?.title && !deletedSet.has(p.title)) periodicMap.set(p.id, p);
+      if (p?.id && p?.title && !deletedSet.has(p.title)) {
+        const existing = periodicMap.get(p.id);
+        periodicMap.set(p.id, {
+          ...p,
+          isPublished: existing ? Boolean(existing.isPublished) : false,
+        });
+      }
     });
     const mergedPeriodicTests = Array.from(periodicMap.values());
 
@@ -731,8 +1121,8 @@ app.post('/api/data/sync', (req, res) => {
   }
 });
 
-// 2b. Cascade delete a periodic test and all associated testRecords on server
-app.delete('/api/data/tests', (req, res) => {
+// 2b. Cascade delete a periodic test and all associated testRecords on server (Admin Only)
+app.delete('/api/data/tests', requireAdmin, (req, res) => {
   try {
     const title =
       typeof req.query.title === 'string'
@@ -811,15 +1201,15 @@ app.delete('/api/data/materials/:id', (req, res) => {
   }
 });
 
-// 5. One-click Full Backup Export & Restore
-app.get('/api/data/backup', (_req, res) => {
+// 5. One-click Full Backup Export & Restore (Admin Only)
+app.get('/api/data/backup', requireAdmin, (_req, res) => {
   const data = loadServerStorage();
   res.setHeader('Content-Disposition', `attachment; filename=class_portal_backup_${Date.now()}.json`);
   res.setHeader('Content-Type', 'application/json');
   res.send(JSON.stringify(data, null, 2));
 });
 
-app.post('/api/data/restore', (req, res) => {
+app.post('/api/data/restore', requireAdmin, (req, res) => {
   try {
     const incomingData = req.body;
     if (!incomingData || typeof incomingData !== 'object') {

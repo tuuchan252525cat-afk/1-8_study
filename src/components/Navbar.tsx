@@ -11,10 +11,11 @@ import {
   ChevronLeft,
   Home,
   PlusCircle,
+  ShieldCheck,
 } from 'lucide-react';
 
 export const Navbar: React.FC = () => {
-  const { currentTab, setCurrentTab, currentStudent, logout, isLoggedIn } = useApp();
+  const { currentTab, setCurrentTab, currentStudent, logout, isLoggedIn, isAdmin } = useApp();
 
   const getPageTitle = () => {
     switch (currentTab) {
@@ -35,6 +36,8 @@ export const Navbar: React.FC = () => {
         return 'マイページ';
       case 'edit':
         return '問題編集 (/edit)';
+      case 'admin':
+        return '管理画面 (/admin)';
       default:
         return 'ポータル';
     }
@@ -125,22 +128,39 @@ export const Navbar: React.FC = () => {
             )}
           </div>
 
-          {/* Zone 2: User Status & Problem Edit Action */}
+          {/* Zone 2: User Status & Admin Controls */}
           <div className="flex items-center gap-2 shrink-0">
             {isLoggedIn && currentStudent ? (
               <div className="flex items-center gap-1.5 sm:gap-2">
-                <button
-                  onClick={() => setCurrentTab('edit')}
-                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl transition-all cursor-pointer text-xs font-black border ${
-                    currentTab === 'edit'
-                      ? 'bg-rose-600 text-white border-rose-600 shadow-2xs'
-                      : 'bg-white hover:bg-stone-100 text-slate-700 border-stone-300 shadow-2xs'
-                  }`}
-                  title="問題・テストの編集 (/edit)"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">問題編集</span>
-                </button>
+                {isAdmin && (
+                  <>
+                    <button
+                      onClick={() => setCurrentTab('admin')}
+                      className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl transition-all cursor-pointer text-xs font-black border ${
+                        currentTab === 'admin'
+                          ? 'bg-[#1c603a] text-white border-[#1c603a] shadow-2xs'
+                          : 'bg-white hover:bg-stone-100 text-[#1c603a] border-stone-300 shadow-2xs'
+                      }`}
+                      title="管理者ダッシュボード (/admin)"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">管理画面</span>
+                    </button>
+
+                    <button
+                      onClick={() => setCurrentTab('edit')}
+                      className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl transition-all cursor-pointer text-xs font-black border ${
+                        currentTab === 'edit'
+                          ? 'bg-rose-600 text-white border-rose-600 shadow-2xs'
+                          : 'bg-white hover:bg-stone-100 text-slate-700 border-stone-300 shadow-2xs'
+                      }`}
+                      title="問題・テストの編集 (/edit)"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">問題編集</span>
+                    </button>
+                  </>
+                )}
 
                 <button
                   onClick={() => setCurrentTab('mypage')}
@@ -151,7 +171,11 @@ export const Navbar: React.FC = () => {
                     className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] text-white font-bold shrink-0"
                     style={{ backgroundColor: currentStudent.avatarColor }}
                   >
-                    {currentStudent.role === 'teacher' ? '先' : currentStudent.attendanceNumber}
+                    {currentStudent.role === 'admin'
+                      ? '管'
+                      : currentStudent.role === 'teacher'
+                      ? '先'
+                      : currentStudent.attendanceNumber}
                   </span>
                   <span className="font-bold text-slate-800 truncate max-w-[65px] sm:max-w-[90px]">
                     {currentStudent.nickname}

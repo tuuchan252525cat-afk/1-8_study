@@ -81,4 +81,22 @@ test('getTabUrl retains the GitHub Pages repo path and formats hash', () => {
   assert.equal(getTabUrl('scores'), '/1-8_study/#/scores');
   assert.equal(getTabUrl('materials'), '/1-8_study/#/materials');
   assert.equal(getTabUrl('edit'), '/1-8_study/#/edit');
+  assert.equal(getTabUrl('admin'), '/1-8_study/#/admin');
+});
+
+test('getTabFromLocation and getAppBasePath support /admin routes', () => {
+  globalThis.window = {
+    location: {
+      pathname: '/1-8_study/admin',
+      search: '',
+      hash: '',
+    },
+  } as unknown as Window & typeof globalThis;
+
+  assert.equal(getAppBasePath(), '/1-8_study/');
+  assert.equal(getTabFromLocation(), 'admin');
+
+  globalThis.window.location.pathname = '/';
+  globalThis.window.location.hash = '#/admin';
+  assert.equal(getTabFromLocation(), 'admin');
 });

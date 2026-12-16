@@ -10,18 +10,18 @@ import {
   Bell,
   User,
   FolderDown,
-  Edit3,
   X,
   Send,
   ChevronRight,
   CalendarClock,
+  ShieldCheck,
 } from 'lucide-react';
 
 export const PortalHomeView: React.FC = () => {
   const {
     setCurrentTab,
-    setEditSectionHint,
     currentStudent,
+    isAdmin,
     periodicTests,
     testRecords,
     materials,
@@ -71,8 +71,8 @@ export const PortalHomeView: React.FC = () => {
   const newForumCount = useMemo(() => countUnseenNew(posts, 'forum'), [posts]);
 
   const handleOpenPeriodicScheduleEdit = () => {
-    setEditSectionHint('periodic');
-    setCurrentTab('edit');
+    if (!isAdmin) return;
+    setCurrentTab('admin');
   };
 
   const handleAskAiSubmit = async (e: React.FormEvent) => {
@@ -148,7 +148,11 @@ export const PortalHomeView: React.FC = () => {
                 className="w-4 h-4 rounded-full flex items-center justify-center text-[10px] text-white font-black"
                 style={{ backgroundColor: currentStudent.avatarColor }}
               >
-                {currentStudent.role === 'teacher' ? '先' : currentStudent.attendanceNumber}
+                {currentStudent.role === 'admin'
+                  ? '管'
+                  : currentStudent.role === 'teacher'
+                  ? '先'
+                  : currentStudent.attendanceNumber}
               </span>
               <span>ログイン中: {currentStudent.nickname}</span>
             </div>
@@ -171,81 +175,101 @@ export const PortalHomeView: React.FC = () => {
       {/* 2. Main Icon-Centered Grid */}
       <div className="bg-[#f0ece1] p-4 sm:p-6 rounded-3xl space-y-4 border border-stone-200/80 shadow-xs">
         {/* Compact Periodic Test Countdown Card */}
-        <button
-          type="button"
-          onClick={handleOpenPeriodicScheduleEdit}
-          className="w-full bg-white hover:bg-stone-50 p-4 sm:p-5 rounded-3xl border border-stone-200/80 shadow-sm transition-all duration-200 flex items-center justify-between gap-3.5 text-left group cursor-pointer hover:border-[#1c603a] hover:shadow-md"
-        >
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div
-              className={`w-12 h-12 rounded-2xl border flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform ${
-                nextExamInfo && nextExamInfo.diffDays <= 7
-                  ? 'bg-rose-50 border-rose-200 text-rose-600'
-                  : 'bg-sky-50 border-sky-200 text-sky-600'
-              }`}
-            >
-              <CalendarClock className="w-6 h-6" />
-            </div>
+        {(() => {
+          const countdownBody = (
+            <>
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div
+                  className={`w-12 h-12 rounded-2xl border flex items-center justify-center shrink-0 ${
+                    isAdmin ? 'group-hover:scale-105 transition-transform' : ''
+                  } ${
+                    nextExamInfo && nextExamInfo.diffDays <= 7
+                      ? 'bg-rose-50 border-rose-200 text-rose-600'
+                      : 'bg-sky-50 border-sky-200 text-sky-600'
+                  }`}
+                >
+                  <CalendarClock className="w-6 h-6" />
+                </div>
 
-            <div className="min-w-0">
-              {nextExamInfo ? (
-                <>
-                  <div className="text-[11px] font-bold text-slate-400">
-                    実施予定日: {nextExamInfo.date.replace(/-/g, '/')}
-                  </div>
-                  <div className="text-sm sm:text-base font-black text-slate-900 truncate">
-                    {nextExamInfo.diffDays === 0
-                      ? `今日は「${nextExamInfo.title}」本番です！`
-                      : `次の定期テスト（${nextExamInfo.title}）まで`}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="text-[11px] font-bold text-slate-400">
-                    テストカウントダウン
-                  </div>
-                  <div className="text-sm sm:text-base font-black text-slate-900">
-                    次の定期テスト日程は未登録です
-                  </div>
-                  <div className="text-xs font-semibold text-slate-500">
-                    タップして「定期テスト日程一覧」から予定日を登録できます
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
+                <div className="min-w-0">
+                  {nextExamInfo ? (
+                    <>
+                      <div className="text-[11px] font-bold text-slate-400">
+                        実施予定日: {nextExamInfo.date.replace(/-/g, '/')}
+                      </div>
+                      <div className="text-sm sm:text-base font-black text-slate-900 truncate">
+                        {nextExamInfo.diffDays === 0
+                          ? `今日は「${nextExamInfo.title}」本番です！`
+                          : `次の定期テスト（${nextExamInfo.title}）まで`}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="text-[11px] font-bold text-slate-400">
+                        テストカウントダウン
+                      </div>
+                      <div className="text-sm sm:text-base font-black text-slate-900">
+                        次の定期テスト日程は未登録です
+                      </div>
+                      <div className="text-xs font-semibold text-slate-500">
+                        {isAdmin
+                          ? 'タップして管理画面（/admin）から予定日を登録できます'
+                          : '管理者により日程が登録されるとカウントダウンが表示されます'}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
 
-          <div className="shrink-0 flex items-center gap-2">
-            {nextExamInfo ? (
-              <div
-                className={`px-3.5 py-2 rounded-2xl border text-center tabular-nums ${
-                  nextExamInfo.diffDays === 0
-                    ? 'bg-rose-600 border-rose-600 text-white'
-                    : nextExamInfo.diffDays <= 7
-                    ? 'bg-amber-50 border-amber-200 text-amber-800'
-                    : 'bg-emerald-50 border-emerald-200 text-[#1c603a]'
-                }`}
-              >
-                {nextExamInfo.diffDays === 0 ? (
-                  <span className="text-xs sm:text-sm font-black">当日！</span>
-                ) : (
-                  <div className="flex items-baseline gap-0.5">
-                    <span className="text-[11px] font-black">あと</span>
-                    <span className="text-xl sm:text-2xl font-black leading-none">
-                      {nextExamInfo.diffDays}
-                    </span>
-                    <span className="text-xs font-black">日</span>
+              <div className="shrink-0 flex items-center gap-2">
+                {nextExamInfo ? (
+                  <div
+                    className={`px-3.5 py-2 rounded-2xl border text-center tabular-nums ${
+                      nextExamInfo.diffDays === 0
+                        ? 'bg-rose-600 border-rose-600 text-white'
+                        : nextExamInfo.diffDays <= 7
+                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                        : 'bg-emerald-50 border-emerald-200 text-[#1c603a]'
+                    }`}
+                  >
+                    {nextExamInfo.diffDays === 0 ? (
+                      <span className="text-xs sm:text-sm font-black">当日！</span>
+                    ) : (
+                      <div className="flex items-baseline gap-0.5">
+                        <span className="text-[11px] font-black">あと</span>
+                        <span className="text-xl sm:text-2xl font-black leading-none">
+                          {nextExamInfo.diffDays}
+                        </span>
+                        <span className="text-xs font-black">日</span>
+                      </div>
+                    )}
                   </div>
+                ) : isAdmin ? (
+                  <span className="px-3 py-1.5 rounded-xl bg-stone-100 group-hover:bg-[#1c603a] text-slate-700 group-hover:text-white text-xs font-black transition-colors whitespace-nowrap">
+                    日程を登録
+                  </span>
+                ) : null}
+                {isAdmin && (
+                  <ChevronRight className="w-4 h-4 text-stone-300 group-hover:text-slate-700 transition-colors hidden sm:block" />
                 )}
               </div>
-            ) : (
-              <span className="px-3 py-1.5 rounded-xl bg-stone-100 group-hover:bg-[#1c603a] text-slate-700 group-hover:text-white text-xs font-black transition-colors whitespace-nowrap">
-                日程を登録
-              </span>
-            )}
-            <ChevronRight className="w-4 h-4 text-stone-300 group-hover:text-slate-700 transition-colors hidden sm:block" />
-          </div>
-        </button>
+            </>
+          );
+
+          return isAdmin ? (
+            <button
+              type="button"
+              onClick={handleOpenPeriodicScheduleEdit}
+              className="w-full bg-white hover:bg-stone-50 p-4 sm:p-5 rounded-3xl border border-stone-200/80 shadow-sm transition-all duration-200 flex items-center justify-between gap-3.5 text-left group cursor-pointer hover:border-[#1c603a] hover:shadow-md"
+            >
+              {countdownBody}
+            </button>
+          ) : (
+            <div className="w-full bg-white p-4 sm:p-5 rounded-3xl border border-stone-200/80 shadow-sm flex items-center justify-between gap-3.5 text-left">
+              {countdownBody}
+            </div>
+          );
+        })()}
 
         {/* Row 1: 2-Column Cards (成績・順位 & 小テスト) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -373,8 +397,8 @@ export const PortalHomeView: React.FC = () => {
           </button>
         </div>
 
-        {/* Row 5: 2-Column Cards (マイページ & 設定/問題編集) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        {/* Row 5: マイページ & Admin-only Dashboard / Edit Cards */}
+        <div className={`grid grid-cols-1 ${isAdmin ? 'sm:grid-cols-2' : ''} gap-4`}>
           {/* Card G: マイページ */}
           <button
             onClick={() => setCurrentTab('mypage')}
@@ -391,21 +415,23 @@ export const PortalHomeView: React.FC = () => {
             </p>
           </button>
 
-          {/* Card H: 設定・問題編集 */}
-          <button
-            onClick={() => setCurrentTab('edit')}
-            className="bg-white hover:bg-stone-50 p-6 rounded-3xl border border-stone-200/80 shadow-sm transition-all duration-200 text-center flex flex-col items-center justify-center group cursor-pointer hover:border-rose-500 hover:shadow-md"
-          >
-            <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 mb-3 group-hover:scale-110 transition-transform">
-              <Edit3 className="w-6 h-6" />
-            </div>
-            <h2 className="text-lg font-black text-slate-900 group-hover:text-rose-600 transition-colors mb-1">
-              設定・問題編集
-            </h2>
-            <p className="text-xs font-semibold text-slate-500">
-              テスト問題や登録教科・日程情報を管理・編集する (/edit)
-            </p>
-          </button>
+          {/* Card H: 管理者専用ダッシュボード (Hidden for regular students) */}
+          {isAdmin && (
+            <button
+              onClick={() => setCurrentTab('admin')}
+              className="bg-white hover:bg-stone-50 p-6 rounded-3xl border border-stone-200/80 shadow-sm transition-all duration-200 text-center flex flex-col items-center justify-center group cursor-pointer hover:border-[#1c603a] hover:shadow-md"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-[#1c603a] mb-3 group-hover:scale-110 transition-transform">
+                <ShieldCheck className="w-6 h-6" />
+              </div>
+              <h2 className="text-lg font-black text-slate-900 group-hover:text-[#1c603a] transition-colors mb-1">
+                管理者ダッシュボード
+              </h2>
+              <p className="text-xs font-semibold text-slate-500">
+                定期テスト日程管理・提出件数確認・成績公開承認 (/admin)
+              </p>
+            </button>
+          )}
         </div>
       </div>
 

@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useMemo, useRef,
 import {
   Student,
   TestRecord,
+  GrowthRegistration,
   WeeklyQuiz,
   QuizQuestion,
   QuizResult,
@@ -33,6 +34,7 @@ import {
   getRecordSubjectCount,
   getRecordSubjectAverage,
   calculateLowestAverageRateDelta,
+  calculateRateDeltaAgainstBaseline,
   resolveRecordMaxScore,
   calculateAnonymousRankings,
   calculatePersonalStanding,
@@ -84,6 +86,7 @@ import {
   deletePostFromCloud,
   fetchPostsFromCloud,
   saveTestRecordToCloud,
+  registerGrowthForLeaderboardInCloud,
   syncTestRecordToAnonymousLeaderboards,
   fetchMyTestRecordsFromCloud,
   fetchLeaderboardTestTitles,
@@ -160,6 +163,12 @@ interface AppContextType {
   topScoreSummary: TopScoreSummary | null;
   personalStanding: PersonalStanding;
   scoreDistribution: ScoreDistributionBin[];
+  registerGrowthForRanking: (
+    baseTestTitle: string,
+    targetTestTitle: string
+  ) => Promise<{ success: boolean; registration?: GrowthRegistration; error?: string }>;
+  compareSelection: { baseTitle?: string; targetTitle?: string } | null;
+  openComparePage: (targetTitle?: string, baseTitle?: string) => void;
 
   // Quizzes (English & Mizo-Blue)
   quizzes: WeeklyQuiz[];
@@ -304,6 +313,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [studentPredictions, setStudentPredictions] = useState<StudentPrediction[]>([]);
   const [posts, setPosts] = useState<ForumPost[]>([]);
   const [editSectionHint, setEditSectionHint] = useState<'quizzes' | 'periodic' | 'subjects' | null>(null);
+  const [compareSelection, setCompareSelection] = useState<{
+    baseTitle?: string;
+    targetTitle?: string;
+  } | null>(null);
 
   // Cloud Sync & Reliability State (surfaces Firestore connection & save issues directly on UI)
   const [cloudSyncStatus, setCloudSyncStatus] = useState<'connected' | 'syncing' | 'error'>('syncing');
@@ -1008,9 +1021,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
+  const openComparePage = (targetTitle?: string, baseTitle?: string) => {
+    setCompareSelection({ targetTitle, baseTitle });
+    setCurrentTab('compare');
+  };
+
   useEffect(() => {
-    // 1. If page was opened directly at /edit or /admin without hash,
-    // normalize URL to #/edit or #/admin so refreshes never 404
+    // 1. If page was opened directly at /edit, /admin, or /compare without hash,
+    // normalize URL to #/edit, #/admin, or #/compare so refreshes never 404
     if (typeof window !== 'undefined') {
       const cleanPath = window.location.pathname.replace(/\/+$/, '');
       if (cleanPath.endsWith('/edit') && !window.location.hash) {
@@ -1019,6 +1037,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       } else if (cleanPath.endsWith('/admin') && !window.location.hash) {
         const base = getAppBasePath();
         window.history.replaceState({ tab: 'admin' }, '', `${base}#/admin`);
+      } else if (cleanPath.endsWith('/compare') && !window.location.hash) {
+        const base = getAppBasePath();
+        window.history.replaceState({ tab: 'compare' }, '', `${base}#/compare`);
       }
     }
 
@@ -1317,14 +1338,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return calculateLowestAverageRateDelta(myActiveTestRecord, myAllRecords);
   }, [myActiveTestRecord, myAllRecords]);
 
+  const myRegisteredGrowth = useMemo(() => {
+    return myActiveTestRecord?.registeredGrowth ?? null;
+  }, [myActiveTestRecord]);
+
+  const myRegisteredGrowthRate = useMemo(() => {
+    return myRegisteredGrowth ? myRegisteredGrowth.growthRate : null;
+  }, [myRegisteredGrowth]);
+
   const myActiveScoreRate = useMemo(() => {
     if (!myActiveTestRecord) return null;
     return calcRatePercent(myActiveTestRecord.totalScore, getRecordMaxScore(myActiveTestRecord)) ?? null;
   }, [myActiveTestRecord]);
-
-  const myActiveRateDelta = useMemo(() => {
-    return myActiveGrowth ? myActiveGrowth.rateDelta : null;
-  }, [myActiveGrowth]);
 
   // Mirror only the logged-in student's own test records when values actually change (persisted sig prevents redundant writes on reload)
   useEffect(() => {
@@ -1338,7 +1363,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     ) {
       return;
     }
-    const sigStorageKey = `classhub_synced_lb_sigs_s${currentStudentNum}_v1`;
+    const sigStorageKey = `classhub_synced_lb_sigs_s${currentStudentNum}_v2`;
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
         const storedRaw = window.localStorage.getItem(sigStorageKey);
@@ -1360,16 +1385,19 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     );
     let hasNewSync = false;
     ownRecords.forEach((rec) => {
-      const { rateDelta } = calculateLowestAverageRateDelta(rec, ownRecords);
+      const reg = rec.registeredGrowth;
       const maxScore = getRecordMaxScore(rec);
       const sigKey = `${currentStudentNum}::${rec.testTitle.trim()}`;
-      const sigVal = `${rec.totalScore}:${maxScore}:${rateDelta}`;
+      const sigVal = `${rec.totalScore}:${maxScore}:${reg ? reg.growthRate : 'none'}`;
       if (syncedLeaderboardSigRef.current.get(sigKey) === sigVal) {
         return;
       }
       syncedLeaderboardSigRef.current.set(sigKey, sigVal);
       hasNewSync = true;
-      syncTestRecordToAnonymousLeaderboards(rec, { rateDelta }).catch(() => {});
+      syncTestRecordToAnonymousLeaderboards(
+        rec,
+        reg ? { rateDelta: reg.growthRate, registeredAt: reg.registeredAt } : null
+      ).catch(() => {});
     });
 
     if (hasNewSync && typeof window !== 'undefined' && window.localStorage) {
@@ -1407,7 +1435,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const loadStanding = async () => {
       const [cloudStanding, topRanks, topGrowth, serverRes] = await Promise.all([
-        fetchMyServerRankStanding(activeTestTitle, myActiveScoreRate, myActiveRateDelta, forceRefresh),
+        fetchMyServerRankStanding(activeTestTitle, myActiveScoreRate, myRegisteredGrowthRate, forceRefresh),
         fetchPublicTopLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT, forceRefresh),
         fetchPublicTopGrowthLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT, forceRefresh),
         !isStaticDeployment()
@@ -1492,7 +1520,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     isActiveTestPublished,
     currentStudentNum,
     myActiveScoreRate,
-    myActiveRateDelta,
+    myRegisteredGrowthRate,
     standingRefreshTick,
   ]);
 
@@ -1543,6 +1571,34 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const averageScore = calcSubjectAverage(total, subjectCount);
     const nowIso = new Date().toISOString();
 
+    const existingReg = existingRecord?.registeredGrowth;
+    let updatedReg: GrowthRegistration | undefined = existingReg;
+    if (existingReg) {
+      const baseRec = myAllRecords.find(
+        (r) => r.testTitle.trim() === existingReg.baseTestTitle.trim()
+      );
+      const recalculated = baseRec
+        ? calculateRateDeltaAgainstBaseline(
+            {
+              ...existingRecord,
+              testDate,
+              scores: normalizedScores,
+              maxScores: normalizedMaxScores,
+              subjectDetails,
+              subjectCount,
+              averageScore,
+              totalScore: total,
+              totalMaxScore: totalMax,
+            },
+            baseRec
+          )
+        : null;
+      updatedReg = {
+        ...existingReg,
+        growthRate: recalculated ?? existingReg.growthRate,
+      };
+    }
+
     const nextRecord: TestRecord = existingRecord
       ? {
           ...existingRecord,
@@ -1555,6 +1611,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           totalScore: total,
           totalMaxScore: totalMax,
           updatedAt: nowIso,
+          ...(updatedReg ? { registeredGrowth: updatedReg } : {}),
         }
       : {
           id: `custom-test-${Date.now()}-${currentStudentNum}`,
@@ -1571,12 +1628,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           updatedAt: nowIso,
         };
 
-    const updatedStudentRecords = [
-      nextRecord,
-      ...myAllRecords.filter((r) => r.testTitle.trim() !== trimmedTitle),
-    ];
-    const { rateDelta } = calculateLowestAverageRateDelta(nextRecord, updatedStudentRecords);
-
     setTestRecords((prev) => {
       const ownPrev = prev.filter((r) => r.studentNumber === currentStudentNum);
       const existingIndex = ownPrev.findIndex(
@@ -1592,13 +1643,101 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setLeaderboardTestTitles((prev) => Array.from(new Set([...prev, testTitle])));
 
-    saveTestRecordToCloud(nextRecord, { rateDelta })
+    saveTestRecordToCloud(
+      nextRecord,
+      updatedReg
+        ? { rateDelta: updatedReg.growthRate, registeredAt: updatedReg.registeredAt }
+        : null
+    )
       .then(() => {
         setStandingRefreshTick((t) => t + 1);
       })
       .catch((e) => {
         console.warn('Test record cloud save notice:', e);
       });
+  };
+
+  const registerGrowthForRanking = async (
+    baseTestTitle: string,
+    targetTestTitle: string
+  ): Promise<{ success: boolean; registration?: GrowthRegistration; error?: string }> => {
+    if (!currentStudentNum || currentStudentNum === 999) {
+      return { success: false, error: '生徒アカウントでログインしてください。' };
+    }
+    const baseRec = myAllRecords.find((r) => r.testTitle.trim() === baseTestTitle.trim());
+    const targetRec = myAllRecords.find((r) => r.testTitle.trim() === targetTestTitle.trim());
+    if (!baseRec || !targetRec) {
+      return { success: false, error: '比較対象のテスト記録が見つかりません。' };
+    }
+    if (baseRec.testTitle.trim() === targetRec.testTitle.trim()) {
+      return { success: false, error: '異なる2つのテストを選択してください。' };
+    }
+
+    const growthRate = calculateRateDeltaAgainstBaseline(targetRec, baseRec);
+    if (growthRate === null) {
+      return { success: false, error: '成長率を計算できませんでした。' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const registration: GrowthRegistration = {
+      baseTestId: baseRec.id,
+      baseTestTitle: baseRec.testTitle,
+      targetTestId: targetRec.id,
+      targetTestTitle: targetRec.testTitle,
+      growthRate,
+      registeredAt: nowIso,
+    };
+
+    const updatedTargetRecord: TestRecord = {
+      ...targetRec,
+      registeredGrowth: registration,
+      updatedAt: nowIso,
+    };
+
+    // Pre-mark leaderboard signature to prevent duplicate write inside effect
+    const sigKey = `${currentStudentNum}::${updatedTargetRecord.testTitle.trim()}`;
+    const maxScore = getRecordMaxScore(updatedTargetRecord);
+    syncedLeaderboardSigRef.current.set(
+      sigKey,
+      `${updatedTargetRecord.totalScore}:${maxScore}:${registration.growthRate}`
+    );
+
+    const updatedRecords = testRecords.some((r) => r.id === updatedTargetRecord.id || (r.testTitle === updatedTargetRecord.testTitle && r.studentNumber === currentStudentNum))
+      ? testRecords.map((r) =>
+          r.id === updatedTargetRecord.id ||
+          (r.testTitle === updatedTargetRecord.testTitle && r.studentNumber === currentStudentNum)
+            ? updatedTargetRecord
+            : r
+        )
+      : [updatedTargetRecord, ...testRecords];
+
+    setTestRecords(updatedRecords);
+    const ownOnly = updatedRecords.filter(
+      (r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim())
+    );
+    setPersistentItem(STORAGE_KEYS.TEST_RECORDS, ownOnly);
+
+    try {
+      if (!isStaticDeployment()) {
+        await fetch('/api/data/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            studentNumber: currentStudentNum,
+            testRecords: ownOnly,
+          }),
+        }).catch(() => {});
+      }
+
+      await registerGrowthForLeaderboardInCloud(updatedTargetRecord, registration);
+      setStandingRefreshTick((t) => t + 1);
+      return { success: true, registration };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'ランキング登録中にエラーが発生しました。',
+      };
+    }
   };
 
   const availableTestTitles = useMemo(() => {
@@ -1655,7 +1794,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return [];
   }, [isActiveTestPublished, cloudTopRankings, serverStandingCounts.serverTopRankings, myActiveTestRecord]);
 
-  // Anonymous TOP-N Growth Rankings (strictly <= PUBLIC_TOP_LIMIT; empty when unpublished)
+  // Anonymous TOP-N Growth Rankings (strictly <= PUBLIC_TOP_LIMIT; ONLY explicitly registered entries; empty when unpublished)
   const anonymousGrowthRankings = useMemo((): AnonymousGrowthItem[] => {
     if (!isActiveTestPublished) return [];
     if (cloudTopGrowthRankings.length > 0) {
@@ -1664,16 +1803,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (serverStandingCounts.serverTopGrowthRankings.length > 0) {
       return limitTopGrowthRankings(serverStandingCounts.serverTopGrowthRankings, PUBLIC_TOP_LIMIT);
     }
-    if (myActiveGrowth) {
+    if (myRegisteredGrowth) {
       return [
         {
           rank: 1,
-          rateDelta: myActiveGrowth.rateDelta,
+          rateDelta: myRegisteredGrowth.growthRate,
         },
       ];
     }
     return [];
-  }, [isActiveTestPublished, cloudTopGrowthRankings, serverStandingCounts.serverTopGrowthRankings, myActiveGrowth]);
+  }, [
+    isActiveTestPublished,
+    cloudTopGrowthRankings,
+    serverStandingCounts.serverTopGrowthRankings,
+    myRegisteredGrowth,
+  ]);
 
   // TOP-N Summary for TAB 2 (never computed from lower-tier or unpublished student records)
   const topScoreSummary = useMemo((): TopScoreSummary | null => {
@@ -1703,11 +1847,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       (isActiveTestPublished ? serverStandingCounts.serverAverageScore : null) ??
       getRecordSubjectAverage(myActiveTestRecord);
 
-    const growthRateDelta =
-      myActiveGrowth?.rateDelta ??
-      (isActiveTestPublished ? serverStandingCounts.serverGrowthRateDelta : null) ??
-      0;
-    const baselineTestTitle = myActiveGrowth?.baselineTestTitle ?? undefined;
+    const hasRegisteredGrowth = Boolean(myRegisteredGrowth);
+    const growthRateDelta = hasRegisteredGrowth
+      ? myRegisteredGrowth!.growthRate
+      : (myActiveGrowth?.rateDelta ?? 0);
+    const baselineTestTitle = hasRegisteredGrowth
+      ? myRegisteredGrowth!.baseTestTitle
+      : (myActiveGrowth?.baselineTestTitle ?? undefined);
 
     if (!isActiveTestPublished) {
       return {
@@ -1722,6 +1868,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         growthRateDelta,
         growthRank: undefined,
         baselineTestTitle,
+        hasRegisteredGrowth,
       };
     }
 
@@ -1745,15 +1892,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     }
 
-    let resolvedGrowthRank = serverStandingCounts.growthRank ?? undefined;
-    if (!resolvedGrowthRank) {
-      const matchedGrowth = anonymousGrowthRankings.find(
-        (item) => Math.abs(item.rateDelta - growthRateDelta) < 0.05
-      );
-      if (matchedGrowth) {
-        resolvedGrowthRank = matchedGrowth.rank;
-      } else if (anonymousGrowthRankings.length === 1) {
-        resolvedGrowthRank = 1;
+    let resolvedGrowthRank: number | undefined = undefined;
+    if (hasRegisteredGrowth) {
+      resolvedGrowthRank = serverStandingCounts.growthRank ?? undefined;
+      if (!resolvedGrowthRank) {
+        const matchedGrowth = anonymousGrowthRankings.find(
+          (item) => Math.abs(item.rateDelta - growthRateDelta) < 0.05
+        );
+        if (matchedGrowth) {
+          resolvedGrowthRank = matchedGrowth.rank;
+        } else if (anonymousGrowthRankings.length === 1) {
+          resolvedGrowthRank = 1;
+        }
       }
     }
 
@@ -1773,12 +1923,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       growthRateDelta,
       growthRank: resolvedGrowthRank,
       baselineTestTitle,
+      hasRegisteredGrowth,
     };
   }, [
     isActiveTestPublished,
     currentStudentNum,
     myActiveTestRecord,
     myActiveGrowth,
+    myRegisteredGrowth,
     serverStandingCounts,
     anonymousRankings,
     anonymousGrowthRankings,
@@ -3137,6 +3289,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         topScoreSummary,
         personalStanding,
         scoreDistribution,
+        registerGrowthForRanking,
+        compareSelection,
+        openComparePage,
         quizzes,
         quizSubmissions,
         submitQuiz,

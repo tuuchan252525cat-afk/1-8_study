@@ -701,42 +701,6 @@ function calcServerRate(score: number, maxScore: number): number {
   return Math.round((score / Math.max(1, maxScore)) * 1000) / 10;
 }
 
-function findServerLowestAverageBaseline(records: any[]): any | null {
-  if (!records || records.length === 0) return null;
-  let best = records[0];
-  let bestAvg = (Number(best.totalScore) || 0) / Math.max(1, getServerRecordSubjectCount(best));
-  let bestRate = ((Number(best.totalScore) || 0) / Math.max(1, getServerRecordMaxScore(best))) * 100;
-  let bestDate = String(best.testDate || '');
-
-  for (let i = 1; i < records.length; i++) {
-    const curr = records[i];
-    const currScore = Number(curr.totalScore) || 0;
-    const currAvg = currScore / Math.max(1, getServerRecordSubjectCount(curr));
-    const currRate = (currScore / Math.max(1, getServerRecordMaxScore(curr))) * 100;
-    const currDate = String(curr.testDate || '');
-
-    if (currAvg < bestAvg - 1e-9) {
-      best = curr;
-      bestAvg = currAvg;
-      bestRate = currRate;
-      bestDate = currDate;
-    } else if (Math.abs(currAvg - bestAvg) <= 1e-9) {
-      if (currRate < bestRate - 1e-9) {
-        best = curr;
-        bestAvg = currAvg;
-        bestRate = currRate;
-        bestDate = currDate;
-      } else if (Math.abs(currRate - bestRate) <= 1e-9 && currDate < bestDate) {
-        best = curr;
-        bestAvg = currAvg;
-        bestRate = currRate;
-        bestDate = currDate;
-      }
-    }
-  }
-  return best;
-}
-
 // Admin Auth Endpoints (Password-only)
 app.get('/api/admin/status', (_req, res) => {
   const envPassword = getEnvAdminPassword();
@@ -1114,39 +1078,26 @@ app.get('/api/data/rankings', (req, res) => {
       }
     }
 
-    // Compute growth against each student's lowest all-subject average test across ALL records
-    const recordsByStudent = new Map<number, any[]>();
-    allRecords.forEach((r: any) => {
-      if (r?.studentNumber !== undefined) {
-        const num = Number(r.studentNumber);
-        const list = recordsByStudent.get(num) || [];
-        list.push(r);
-        recordsByStudent.set(num, list);
-      }
-    });
-
+    // Rank ONLY students who explicitly registered a growth rate from the test comparison page
     const growthItems: Array<{
       studentNumber: number;
       rateDelta: number;
     }> = [];
-    scored.forEach((curr) => {
-      const studentRecords = recordsByStudent.get(curr.studentNumber) || [];
-      let rateDelta = 0;
-      if (studentRecords.length > 1) {
-        const baseline = findServerLowestAverageBaseline(studentRecords);
-        if (baseline && baseline.testTitle !== testTitle) {
-          const baseScore = Number(baseline.totalScore) || 0;
-          const baseMax = Math.max(1, getServerRecordMaxScore(baseline));
-          const currExactRate = (curr.score / Math.max(1, curr.maxScore)) * 100;
-          const baseExactRate = (baseScore / baseMax) * 100;
-          const rounded = Math.round((currExactRate - baseExactRate) * 10) / 10;
-          rateDelta = Object.is(rounded, -0) || Math.abs(rounded) < 0.05 ? 0 : rounded;
-        }
+    currentRecords.forEach((r: any) => {
+      const reg = r?.registeredGrowth;
+      if (
+        reg &&
+        typeof reg.growthRate === 'number' &&
+        Number.isFinite(reg.growthRate) &&
+        (!reg.targetTestTitle || String(reg.targetTestTitle).trim() === testTitle)
+      ) {
+        const rounded = Math.round(reg.growthRate * 10) / 10;
+        const safeRate = Object.is(rounded, -0) || Math.abs(rounded) < 0.05 ? 0 : rounded;
+        growthItems.push({
+          studentNumber: Number(r.studentNumber),
+          rateDelta: safeRate,
+        });
       }
-      growthItems.push({
-        studentNumber: curr.studentNumber,
-        rateDelta,
-      });
     });
 
     growthItems.sort((a, b) => b.rateDelta - a.rateDelta);

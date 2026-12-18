@@ -12,6 +12,7 @@ import {
   Home,
   PlusCircle,
   ShieldCheck,
+  GitCompare,
 } from 'lucide-react';
 
 export const Navbar: React.FC = () => {
@@ -23,6 +24,8 @@ export const Navbar: React.FC = () => {
       case 'scores':
       case 'tests':
         return '成績・順位';
+      case 'compare':
+        return 'テスト比較';
       case 'quiz':
         return '小テスト';
       case 'ai_analyzer':
@@ -132,6 +135,20 @@ export const Navbar: React.FC = () => {
           <div className="flex items-center gap-2 shrink-0">
             {isLoggedIn && currentStudent ? (
               <div className="flex items-center gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCurrentTab('compare')}
+                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl transition-all cursor-pointer text-xs font-black border ${
+                    currentTab === 'compare'
+                      ? 'bg-[#1c603a] text-white border-[#1c603a] shadow-2xs'
+                      : 'bg-white/90 hover:bg-stone-100 text-slate-700 border-stone-300 shadow-2xs'
+                  }`}
+                  title="テスト比較 (/compare)"
+                >
+                  <GitCompare className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">テスト比較</span>
+                  <span className="sm:hidden">比較</span>
+                </button>
                 {isAdmin && (
                   <>
                     <button

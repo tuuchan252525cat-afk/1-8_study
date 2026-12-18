@@ -66,7 +66,8 @@
         "averageScore": { "type": "number" },
         "totalScore": { "type": "number" },
         "totalMaxScore": { "type": "number" },
-        "updatedAt": { "type": "string", "maxLength": 64 }
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "registeredGrowth": { "type": "object" }
       },
       "required": ["id", "testTitle", "studentNumber", "totalScore"]
     },
@@ -146,10 +147,13 @@
     },
     "GrowthLeaderboardEntry": {
       "title": "GrowthLeaderboardEntry",
-      "description": "Anonymous growth entry in a per-test growth leaderboard (contains NO student identity, rateDelta only)",
+      "description": "Anonymous explicitly-registered growth entry in a per-test growth leaderboard (contains NO student identity)",
       "type": "object",
       "properties": {
         "rateDelta": { "type": "number" },
+        "growthRate": { "type": "number" },
+        "isRegistered": { "type": "boolean" },
+        "registeredAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["rateDelta"]

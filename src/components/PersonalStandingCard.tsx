@@ -22,6 +22,7 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
     activeTestTitle,
     isActiveTestPublished,
     myAllRecords,
+    openComparePage,
   } = useApp();
 
   const myActiveRecord = useMemo(() => {
@@ -40,18 +41,27 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
     [myActiveRecord, myAllRecords]
   );
 
+  const registeredBaseTitle = myActiveRecord?.registeredGrowth?.baseTestTitle || '';
+
   const [selectedBaselineTitle, setSelectedBaselineTitle] = useState<string>(
-    () => defaultBaselineRecord?.testTitle || ''
+    () => registeredBaseTitle || defaultBaselineRecord?.testTitle || ''
   );
 
   useEffect(() => {
+    if (
+      registeredBaseTitle &&
+      comparableRecords.some((rec) => rec.testTitle === registeredBaseTitle)
+    ) {
+      setSelectedBaselineTitle(registeredBaseTitle);
+      return;
+    }
     const stillValid = comparableRecords.some(
       (rec) => rec.testTitle === selectedBaselineTitle
     );
     if (!stillValid) {
       setSelectedBaselineTitle(defaultBaselineRecord?.testTitle || '');
     }
-  }, [activeTestTitle, comparableRecords, defaultBaselineRecord, selectedBaselineTitle]);
+  }, [activeTestTitle, registeredBaseTitle, comparableRecords, defaultBaselineRecord, selectedBaselineTitle]);
 
   if (!currentStudent) return null;
 
@@ -265,28 +275,46 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
                 )}
               </div>
 
-              <div className="mt-2">
+              <div className="mt-2 space-y-2">
                 {hasComparableBaseline ? (
-                  <label className="block">
-                    <span className="text-[10px] font-black text-stone-500 block mb-1">
-                      比較対象のテストを選択
-                    </span>
-                    <select
-                      aria-label="比較対象のテストを選択"
-                      value={selectedBaselineRecord?.testTitle || ''}
-                      onChange={(e) => setSelectedBaselineTitle(e.target.value)}
-                      className="w-full text-[11px] font-bold text-slate-800 bg-white border border-stone-300 rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-[#1c603a] cursor-pointer"
+                  <>
+                    <label className="block">
+                      <span className="text-[10px] font-black text-stone-500 flex items-center justify-between gap-1 mb-1">
+                        <span>比較対象のテストを選択</span>
+                        {myActiveRecord?.registeredGrowth &&
+                          selectedBaselineRecord?.testTitle ===
+                            myActiveRecord.registeredGrowth.baseTestTitle && (
+                            <span className="text-[10px] font-black text-[#1c603a]">
+                              ✓ ランキング登録済み
+                            </span>
+                          )}
+                      </span>
+                      <select
+                        aria-label="比較対象のテストを選択"
+                        value={selectedBaselineRecord?.testTitle || ''}
+                        onChange={(e) => setSelectedBaselineTitle(e.target.value)}
+                        className="w-full text-[11px] font-bold text-slate-800 bg-white border border-stone-300 rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-[#1c603a] cursor-pointer"
+                      >
+                        {comparableRecords.map((rec) => {
+                          const avg = getRecordSubjectAverage(rec).toFixed(1);
+                          return (
+                            <option key={rec.id || rec.testTitle} value={rec.testTitle}>
+                              {rec.testTitle} (平均{avg}点)
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openComparePage(activeTestTitle, selectedBaselineRecord?.testTitle)
+                      }
+                      className="w-full py-2 px-2.5 rounded-xl bg-[#f4f8f5] hover:bg-[#e5f1e8] text-[#1c603a] border border-[#1c603a]/25 text-[11px] font-black transition-colors cursor-pointer text-center"
                     >
-                      {comparableRecords.map((rec) => {
-                        const avg = getRecordSubjectAverage(rec).toFixed(1);
-                        return (
-                          <option key={rec.id || rec.testTitle} value={rec.testTitle}>
-                            {rec.testTitle} (平均{avg}点)
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </label>
+                      📊 詳しく比較・ランキングに登録する →
+                    </button>
+                  </>
                 ) : (
                   <p className="text-[11px] text-stone-500 font-bold mt-1">
                     比較データなし（他回の記録を追加すると比較できます）

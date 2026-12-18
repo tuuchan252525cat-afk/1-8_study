@@ -48,7 +48,7 @@ import {
   calcSubjectAverage,
   getRecordSubjectCount,
   resolveRecordMaxScore,
-  calculateLowestAverageRateDelta,
+  calculateRateDeltaAgainstBaseline,
   calculateAnonymousRankingsFromEntries,
   calculateAnonymousGrowthFromEntries,
 } from './privacyRankings';
@@ -57,7 +57,17 @@ import {
   normalizeEnabledSubjects,
   applyOfficialMaxScoresToRecord,
 } from '../constants/subjects';
-import { Student, StudyMaterial, StudentPrediction, WeeklyQuiz, TestRecord, ForumPost, QuizResult, PeriodicTestSchedule } from '../types';
+import {
+  Student,
+  StudyMaterial,
+  StudentPrediction,
+  WeeklyQuiz,
+  TestRecord,
+  GrowthRegistration,
+  ForumPost,
+  QuizResult,
+  PeriodicTestSchedule,
+} from '../types';
 
 /**
  * Firebase configuration for 1-8 SITE.
@@ -1187,7 +1197,7 @@ export async function renamePeriodicTestInCloud(
       await batch.commit();
     }
 
-    // Recalculate growthLeaderboards entries for each affected student
+    // Update ONLY explicitly registered growthLeaderboards entries for affected students
     for (const studentNum of affectedStudentNumbers) {
       try {
         const studentSnap = await getDocs(
@@ -1207,13 +1217,41 @@ export async function renamePeriodicTestInCloud(
         });
 
         for (const rec of studentRecords) {
-          const { rateDelta } = calculateLowestAverageRateDelta(rec, studentRecords);
+          if (!rec.registeredGrowth) continue;
+          const updatedTargetTitle =
+            trimmedOld && rec.registeredGrowth.targetTestTitle === trimmedOld
+              ? trimmedNew
+              : rec.registeredGrowth.targetTestTitle || rec.testTitle;
+          const updatedBaseTitle =
+            trimmedOld && rec.registeredGrowth.baseTestTitle === trimmedOld
+              ? trimmedNew
+              : rec.registeredGrowth.baseTestTitle;
+          const baseRec = studentRecords.find((r) => r.testTitle.trim() === updatedBaseTitle.trim());
+          const recalculatedRate =
+            baseRec ? calculateRateDeltaAgainstBaseline(rec, baseRec) : null;
+          const nextGrowthRate = recalculatedRate ?? rec.registeredGrowth.growthRate;
+          const updatedReg: GrowthRegistration = {
+            ...rec.registeredGrowth,
+            baseTestTitle: updatedBaseTitle,
+            targetTestTitle: updatedTargetTitle,
+            growthRate: nextGrowthRate,
+          };
+
+          await setDoc(
+            doc(db, COLLECTIONS.TEST_RECORDS, toSafeFirestoreId(rec.id)),
+            sanitizeForFirestore({ registeredGrowth: updatedReg, updatedAt: nowIso }),
+            { merge: true }
+          );
+
           const lbId = toTestLeaderboardId(rec.testTitle);
           const opaqueId = toOpaqueLeaderboardEntryId(rec.testTitle, studentNum);
           await setDoc(
             doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, lbId, 'entries', opaqueId),
             sanitizeForFirestore({
-              rateDelta,
+              rateDelta: nextGrowthRate,
+              growthRate: nextGrowthRate,
+              isRegistered: true,
+              registeredAt: updatedReg.registeredAt || nowIso,
               updatedAt: nowIso,
             }),
             { merge: true }
@@ -1599,12 +1637,12 @@ function getRecordMaxForLeaderboard(record: TestRecord): number {
 }
 
 /**
- * Mirrors a single TestRecord (plus optional rate-based growth delta) to the anonymous
+ * Mirrors a single TestRecord (plus optional EXPLICITLY REGISTERED growth delta) to the anonymous
  * per-test leaderboard subcollections so public TOP-N queries never touch PII.
  */
 export async function syncTestRecordToAnonymousLeaderboards(
   record: TestRecord,
-  growthInfo?: { rateDelta: number } | null
+  growthInfo?: { rateDelta: number; registeredAt?: string } | null
 ): Promise<void> {
   if (!record?.testTitle || record.studentNumber === undefined || isFirestoreQuotaExceeded()) return;
   try {
@@ -1639,7 +1677,20 @@ export async function syncTestRecordToAnonymousLeaderboards(
       { merge: true }
     );
 
-    if (growthInfo && typeof growthInfo.rateDelta === 'number') {
+    const registeredGrowth =
+      growthInfo && typeof growthInfo.rateDelta === 'number'
+        ? {
+            rateDelta: growthInfo.rateDelta,
+            registeredAt: growthInfo.registeredAt || nowIso,
+          }
+        : record.registeredGrowth
+          ? {
+              rateDelta: record.registeredGrowth.growthRate,
+              registeredAt: record.registeredGrowth.registeredAt || nowIso,
+            }
+          : null;
+
+    if (registeredGrowth && typeof registeredGrowth.rateDelta === 'number') {
       await setDoc(
         doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId),
         sanitizeForFirestore({
@@ -1653,7 +1704,10 @@ export async function syncTestRecordToAnonymousLeaderboards(
       await setDoc(
         doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries', opaqueId),
         sanitizeForFirestore({
-          rateDelta: growthInfo.rateDelta,
+          rateDelta: registeredGrowth.rateDelta,
+          growthRate: registeredGrowth.rateDelta,
+          isRegistered: true,
+          registeredAt: registeredGrowth.registeredAt,
           updatedAt: nowIso,
         }),
         { merge: true }
@@ -1665,13 +1719,72 @@ export async function syncTestRecordToAnonymousLeaderboards(
 }
 
 /**
+ * Explicitly registers (or overwrites) a student's chosen comparison growth rate
+ * onto their target TestRecord and anonymous `growthLeaderboards` entry.
+ */
+export async function registerGrowthForLeaderboardInCloud(
+  targetRecord: TestRecord,
+  registration: GrowthRegistration
+): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
+  try {
+    const docId = toSafeFirestoreId(targetRecord.id);
+    const nowIso = new Date().toISOString();
+    const payload = sanitizeForFirestore({
+      ...targetRecord,
+      id: docId,
+      registeredGrowth: registration,
+      updatedAt: targetRecord.updatedAt || nowIso,
+    });
+    await setDoc(doc(db, COLLECTIONS.TEST_RECORDS, docId), payload, { merge: true });
+
+    const testId = toTestLeaderboardId(targetRecord.testTitle);
+    const opaqueId = toOpaqueLeaderboardEntryId(targetRecord.testTitle, targetRecord.studentNumber);
+
+    await setDoc(
+      doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId),
+      sanitizeForFirestore({
+        id: testId,
+        testTitle: targetRecord.testTitle.slice(0, 128),
+        updatedAt: nowIso,
+      }),
+      { merge: true }
+    );
+
+    await setDoc(
+      doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries', opaqueId),
+      sanitizeForFirestore({
+        rateDelta: registration.growthRate,
+        growthRate: registration.growthRate,
+        isRegistered: true,
+        registeredAt: registration.registeredAt,
+        updatedAt: nowIso,
+      }),
+      { merge: true }
+    );
+
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.MY_TEST_RECORDS(targetRecord.studentNumber));
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.TOP_GROWTH(testId));
+    invalidateCachePrefix(`fs_cache_standing_${testId}_`);
+  } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
+    const errorMsg = err?.message || String(err);
+    console.warn('[Firebase] Failed to register growth rate:', errorMsg);
+    throw new Error(`成長率ランキング登録エラー: ${errorMsg}`);
+  }
+}
+
+/**
  * Saves or updates a student's own test score record in Firebase Firestore
  * (`testRecords` collection) and updates their anonymous entry in `testLeaderboards`
- * (and `growthLeaderboards`).
+ * (and `growthLeaderboards` ONLY if growth rate has been explicitly registered).
  */
 export async function saveTestRecordToCloud(
   record: TestRecord,
-  growthInfo?: { rateDelta: number } | null
+  growthInfo?: { rateDelta: number; registeredAt?: string } | null
 ): Promise<void> {
   if (isFirestoreQuotaExceeded()) return;
   try {
@@ -1941,7 +2054,8 @@ export function subscribeToPublicTopLeaderboard(
 }
 
 /**
- * Fetches ONLY the top `limitCount` anonymous growth entries for a test via server-side orderBy + limit.
+ * Fetches ONLY the top `limitCount` explicitly-registered anonymous growth entries for a test via server-side orderBy('growthRate', 'desc') + limit.
+ * Legacy auto-seeded docs without `growthRate` are automatically excluded by Firestore's single-field index.
  */
 export async function fetchPublicTopGrowthLeaderboard(
   testTitle: string,
@@ -1961,16 +2075,16 @@ export async function fetchPublicTopGrowthLeaderboard(
   try {
     const q = query(
       collection(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries'),
-      orderBy('rateDelta', 'desc'),
+      orderBy('growthRate', 'desc'),
       limit(limitCount)
     );
     const snap = await getDocs(q);
     const entries: Array<{ rateDelta: number }> = [];
     snap.forEach((d) => {
       const data = d.data();
-      if (typeof data.rateDelta === 'number') {
+      if (data.isRegistered !== false && typeof data.growthRate === 'number') {
         entries.push({
-          rateDelta: data.rateDelta,
+          rateDelta: data.growthRate,
         });
       }
     });
@@ -1984,7 +2098,7 @@ export async function fetchPublicTopGrowthLeaderboard(
 }
 
 /**
- * Subscribes in real time ONLY to the top `limitCount` anonymous growth entries for a test.
+ * Subscribes in real time ONLY to the top `limitCount` explicitly-registered anonymous growth entries for a test.
  */
 export function subscribeToPublicTopGrowthLeaderboard(
   testTitle: string,
@@ -1996,7 +2110,7 @@ export function subscribeToPublicTopGrowthLeaderboard(
     const testId = toTestLeaderboardId(testTitle);
     const q = query(
       collection(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries'),
-      orderBy('rateDelta', 'desc'),
+      orderBy('growthRate', 'desc'),
       limit(limitCount)
     );
     return onSnapshot(
@@ -2005,9 +2119,9 @@ export function subscribeToPublicTopGrowthLeaderboard(
         const entries: Array<{ rateDelta: number }> = [];
         snapshot.forEach((d) => {
           const data = d.data();
-          if (typeof data.rateDelta === 'number') {
+          if (data.isRegistered !== false && typeof data.growthRate === 'number') {
             entries.push({
-              rateDelta: data.rateDelta,
+              rateDelta: data.growthRate,
             });
           }
         });
@@ -2030,7 +2144,7 @@ export function subscribeToPublicTopGrowthLeaderboard(
 export async function fetchMyServerRankStanding(
   testTitle: string,
   myScoreRate: number | null,
-  myRateDelta: number | null,
+  myRegisteredGrowthRate: number | null,
   forceRefresh = false
 ): Promise<{
   totalParticipants: number;
@@ -2044,7 +2158,7 @@ export async function fetchMyServerRankStanding(
   const cacheKey = FIRESTORE_CACHE_KEYS.RANK_STANDING(
     testId,
     myScoreRate === null ? 'none' : String(myScoreRate),
-    myRateDelta === null ? 'none' : String(myRateDelta)
+    myRegisteredGrowthRate === null ? 'none' : String(myRegisteredGrowthRate)
   );
   if (!forceRefresh) {
     const cached = getCachedEntry<{
@@ -2077,10 +2191,10 @@ export async function fetchMyServerRankStanding(
     }
 
     let growthRank: number | null = null;
-    if (myRateDelta !== null) {
+    if (myRegisteredGrowthRate !== null) {
       const growthCol = collection(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries');
       const aheadGrowthSnap = await getCountFromServer(
-        query(growthCol, where('rateDelta', '>', myRateDelta))
+        query(growthCol, where('growthRate', '>', myRegisteredGrowthRate))
       );
       growthRank = aheadGrowthSnap.data().count + 1;
     }

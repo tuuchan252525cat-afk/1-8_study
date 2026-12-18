@@ -16,6 +16,7 @@ export const ScoreManagementView: React.FC = () => {
     topScoreSummary,
     personalStanding,
     refreshScoresData,
+    openComparePage,
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<'ranks' | 'comparison' | 'growth'>('ranks');
@@ -492,7 +493,7 @@ export const ScoreManagementView: React.FC = () => {
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-600 font-bold mb-3 px-1">
               <span className="text-slate-800">
-                ◎ 最低平均点比 · 総合得点率上昇ランキング（氏名・出席番号は完全非公開）
+                ◎ テスト比較ページ登録ベース · 総合得点率上昇ランキング（氏名・出席番号は完全非公開）
               </span>
               <span className="text-[#1c603a] bg-[#f4f8f5] border border-[#1c603a]/20 px-2.5 py-0.5 rounded-lg font-black">
                 上位{PUBLIC_TOP_LIMIT}名限定公開（TOP {PUBLIC_TOP_LIMIT}）
@@ -508,15 +509,24 @@ export const ScoreManagementView: React.FC = () => {
                   現在、管理者が成績を集計中です。公開されるまでお待ちください
                 </p>
                 <p className="text-xs text-stone-500 font-medium">
-                  ご自身の成長度（比較対象のテスト選択）は上の「マイスコアレポート」でいつでも確認できます。
+                  ご自身の成長度確認やランキングへの成長率登録は「テスト比較」ページから行えます。
                 </p>
               </div>
             ) : visibleTopGrowthRankings.length === 0 ? (
-              <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-2">
-                <p className="text-sm font-black text-slate-800">成長度データは集計中です</p>
-                <p className="text-xs text-stone-500">
-                  点数を記録すると、最低全教科平均点の回からの総合得点率上昇ランキング（TOP {PUBLIC_TOP_LIMIT}）が公開されます。
+              <div className="p-8 text-center bg-[#fdfbf7] rounded-3xl border border-stone-200 space-y-3">
+                <p className="text-sm font-black text-slate-800">
+                  比較ページから成長率を登録した生徒のみ表示されます
                 </p>
+                <p className="text-xs text-stone-500">
+                  過去のテストと比較して成長率を登録すると、匿名ランキング（TOP {PUBLIC_TOP_LIMIT}）に掲載されます。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openComparePage(activeTestTitle)}
+                  className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black transition-colors cursor-pointer shadow-xs"
+                >
+                  <span>📊 テスト比較ページで登録する →</span>
+                </button>
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -576,7 +586,7 @@ export const ScoreManagementView: React.FC = () => {
                               )}
                             </div>
                             <span className="text-[11px] text-stone-500 font-bold block mt-0.5">
-                              ◎ 最低全教科平均点の回からの得点率上昇
+                              ◎ 登録されたテスト比較による得点率上昇
                             </span>
                           </div>
                         </div>

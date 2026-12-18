@@ -5,6 +5,7 @@ export const VALID_TABS: readonly AppTab[] = [
   'home',
   'scores',
   'tests',
+  'compare',
   'quiz',
   'ai_analyzer',
   'periodic_predicted',
@@ -36,9 +37,9 @@ export const getAppBasePath = (): string => {
   const segments = pathname.split('/').filter(Boolean);
 
   if (segments.length > 0) {
-    // If the path ends with a route like 'edit' or 'admin', exclude it to find the base repository path
+    // If the path ends with a route like 'edit', 'admin', or 'compare', exclude it to find the base repository path
     const lastSeg = segments[segments.length - 1];
-    if (lastSeg === 'edit' || lastSeg === 'admin') {
+    if (lastSeg === 'edit' || lastSeg === 'admin' || lastSeg === 'compare') {
       const parentSegments = segments.slice(0, -1);
       return parentSegments.length > 0 ? `/${parentSegments.join('/')}/` : '/';
     }
@@ -74,14 +75,20 @@ export const getTabFromLocation = (): AppTab => {
   if (searchParams.has('edit')) {
     return 'edit';
   }
+  if (searchParams.has('compare')) {
+    return 'compare';
+  }
 
-  // 3. Check direct pathname: e.g. "/admin", "/edit", "/1-8_study/admin"
+  // 3. Check direct pathname: e.g. "/admin", "/edit", "/compare", "/1-8_study/compare"
   const cleanPath = window.location.pathname.replace(/\/+$/, '');
   if (cleanPath.endsWith('/admin')) {
     return 'admin';
   }
   if (cleanPath.endsWith('/edit')) {
     return 'edit';
+  }
+  if (cleanPath.endsWith('/compare')) {
+    return 'compare';
   }
 
   return 'portal';

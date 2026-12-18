@@ -12,6 +12,7 @@ import {
   getComparableBaselineRecords,
   getDefaultComparableBaselineRecord,
   calculateRateDeltaAgainstBaseline,
+  calculatePerSubjectComparison,
   calculateAnonymousGrowthFromEntries,
   formatSignedRate,
 } from './privacyRankings.js';
@@ -273,5 +274,70 @@ test('applyOfficialMaxScoresToRecord recalculates totalMaxScore, maxScores, subj
   assert.equal(clamped.scores.english, 100);
   assert.equal(clamped.totalScore, 290);
   assert.equal(clamped.totalMaxScore, 300);
+});
+
+test('calculatePerSubjectComparison calculates achievement rates and rateDiff strictly in percentage points', () => {
+  const baseRecord: TestRecord = {
+    id: 'base-1',
+    testTitle: '2学期中間テスト',
+    testDate: '2026-10-15',
+    studentNumber: 1,
+    scores: { japanese: 80, math: 100, english: 70 },
+    maxScores: { japanese: 100, math: 200, english: 100 },
+    subjectDetails: [
+      { subjectKey: 'japanese', subject: '国語', score: 80, maxScore: 100 },
+      { subjectKey: 'math', subject: '数学', score: 100, maxScore: 200 },
+      { subjectKey: 'english', subject: '英語', score: 70, maxScore: 100 },
+    ],
+    totalScore: 250,
+    totalMaxScore: 400,
+    subjectCount: 3,
+    averageScore: 83.3,
+  };
+
+  const targetRecord: TestRecord = {
+    id: 'target-1',
+    testTitle: '2学期期末テスト',
+    testDate: '2026-11-28',
+    studentNumber: 1,
+    scores: { japanese: 90, math: 150, chemistry: 88 },
+    maxScores: { japanese: 100, math: 200, chemistry: 100 },
+    subjectDetails: [
+      { subjectKey: 'japanese', subject: '国語', score: 90, maxScore: 100 },
+      { subjectKey: 'math', subject: '数学', score: 150, maxScore: 200 },
+      { subjectKey: 'chemistry', subject: '化学', score: 88, maxScore: 100 },
+    ],
+    totalScore: 328,
+    totalMaxScore: 400,
+    subjectCount: 3,
+    averageScore: 109.3,
+  };
+
+  const rows = calculatePerSubjectComparison(baseRecord, targetRecord);
+  assert.equal(rows.length, 4);
+
+  const jp = rows.find((r) => r.subjectKey === 'japanese')!;
+  assert.equal(jp.baseRate, 80.0);
+  assert.equal(jp.targetRate, 90.0);
+  assert.equal(jp.rateDiff, 10.0);
+
+  const math = rows.find((r) => r.subjectKey === 'math')!;
+  assert.equal(math.baseRate, 50.0);
+  assert.equal(math.targetRate, 75.0);
+  assert.equal(math.rateDiff, 25.0);
+
+  const eng = rows.find((r) => r.subjectKey === 'english')!;
+  assert.equal(eng.hasBase, true);
+  assert.equal(eng.hasTarget, false);
+  assert.equal(eng.baseRate, 70.0);
+  assert.equal(eng.targetRate, null);
+  assert.equal(eng.rateDiff, null);
+
+  const chem = rows.find((r) => r.subjectKey === 'chemistry')!;
+  assert.equal(chem.hasBase, false);
+  assert.equal(chem.hasTarget, true);
+  assert.equal(chem.baseRate, null);
+  assert.equal(chem.targetRate, 88.0);
+  assert.equal(chem.rateDiff, null);
 });
 

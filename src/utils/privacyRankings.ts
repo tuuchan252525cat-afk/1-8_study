@@ -80,7 +80,7 @@ export interface RecordLike {
   totalMaxScore?: number;
   subjectCount?: number;
   averageScore?: number;
-  subjectDetails?: Array<{ maxScore?: number }>;
+  subjectDetails?: Array<{ subjectKey?: string; subject?: string; score?: number; maxScore?: number }>;
   scores?: Record<string, number | undefined>;
   maxScores?: Record<string, number | undefined>;
 }
@@ -276,6 +276,145 @@ export function calculateRateDeltaAgainstBaseline<T extends RecordLike>(
   const baseRate = (baselineRecord.totalScore / baseMax) * 100;
   const rounded = Math.round((currRate - baseRate) * 10) / 10;
   return Object.is(rounded, -0) || Math.abs(rounded) < 0.05 ? 0 : rounded;
+}
+
+export interface SubjectRateComparisonRow {
+  subjectKey: string;
+  subjectLabel: string;
+  hasBase: boolean;
+  hasTarget: boolean;
+  baseScore: number | null;
+  baseMaxScore: number | null;
+  baseRate: number | null;
+  targetScore: number | null;
+  targetMaxScore: number | null;
+  targetRate: number | null;
+  rateDiff: number | null;
+}
+
+const DEFAULT_SUBJECT_LABEL_MAP: Record<string, string> = {
+  japanese: '国語',
+  math: '数学',
+  english: '英語',
+  geography: '地理',
+  history: '歴史',
+  biology: '生物',
+  chemistry: '化学',
+  physics: '物理',
+  home: '家庭',
+  kimiron: 'きみろん',
+  other: 'その他',
+};
+
+const DEFAULT_ORDERED_SUBJECT_KEYS = Object.keys(DEFAULT_SUBJECT_LABEL_MAP);
+
+function extractSubjectScoreMap(
+  record: RecordLike | null | undefined,
+  labelLookup: Map<string, string>
+): Map<string, { label: string; score: number; maxScore: number }> {
+  const map = new Map<string, { label: string; score: number; maxScore: number }>();
+  if (!record) return map;
+
+  if (Array.isArray(record.subjectDetails) && record.subjectDetails.length > 0) {
+    for (const detail of record.subjectDetails) {
+      if (!detail || typeof detail.score !== 'number') continue;
+      const key = detail.subjectKey || detail.subject || '';
+      if (!key) continue;
+      const maxScore = Math.max(1, Number(detail.maxScore) || 100);
+      const label = detail.subject || labelLookup.get(key) || DEFAULT_SUBJECT_LABEL_MAP[key] || key;
+      map.set(key, { label, score: detail.score, maxScore });
+    }
+  }
+
+  if (record.scores && typeof record.scores === 'object') {
+    for (const [key, rawScore] of Object.entries(record.scores)) {
+      if (rawScore === undefined || rawScore === null || map.has(key)) continue;
+      const score = Number(rawScore);
+      if (!Number.isFinite(score)) continue;
+      const maxScore = Math.max(1, Number(record.maxScores?.[key] ?? 100) || 100);
+      const label = labelLookup.get(key) || DEFAULT_SUBJECT_LABEL_MAP[key] || key;
+      map.set(key, { label, score, maxScore });
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Compares per-subject achievement rates (%) between a baseline test record and a target test record.
+ * Strictly computes percentage rates and percentage-point differences (never raw score point diffs).
+ */
+export function calculatePerSubjectComparison<T extends RecordLike>(
+  baseRecord: T | null | undefined,
+  targetRecord: T | null | undefined,
+  orderedSubjects: Array<{ key: string; label: string }> = []
+): SubjectRateComparisonRow[] {
+  const labelLookup = new Map<string, string>(Object.entries(DEFAULT_SUBJECT_LABEL_MAP));
+  orderedSubjects.forEach((s) => {
+    if (s?.key && s?.label) labelLookup.set(s.key, s.label);
+  });
+
+  const baseMap = extractSubjectScoreMap(baseRecord, labelLookup);
+  const targetMap = extractSubjectScoreMap(targetRecord, labelLookup);
+
+  const orderedKeys: string[] = [];
+  const seen = new Set<string>();
+
+  const pushIfPresent = (key: string) => {
+    if (!seen.has(key) && (baseMap.has(key) || targetMap.has(key))) {
+      seen.add(key);
+      orderedKeys.push(key);
+    }
+  };
+
+  const preferredOrder =
+    orderedSubjects.length > 0
+      ? orderedSubjects.map((s) => s.key)
+      : DEFAULT_ORDERED_SUBJECT_KEYS;
+
+  preferredOrder.forEach(pushIfPresent);
+  DEFAULT_ORDERED_SUBJECT_KEYS.forEach(pushIfPresent);
+  baseMap.forEach((_v, k) => pushIfPresent(k));
+  targetMap.forEach((_v, k) => pushIfPresent(k));
+
+  return orderedKeys.map((subjectKey) => {
+    const baseEntry = baseMap.get(subjectKey);
+    const targetEntry = targetMap.get(subjectKey);
+    const subjectLabel =
+      targetEntry?.label ||
+      baseEntry?.label ||
+      labelLookup.get(subjectKey) ||
+      DEFAULT_SUBJECT_LABEL_MAP[subjectKey] ||
+      subjectKey;
+
+    const baseRate = baseEntry ? calcRatePercent(baseEntry.score, baseEntry.maxScore) ?? null : null;
+    const targetRate = targetEntry
+      ? calcRatePercent(targetEntry.score, targetEntry.maxScore) ?? null
+      : null;
+
+    let rateDiff: number | null = null;
+    if (baseEntry && targetEntry) {
+      const exactDiff =
+        (targetEntry.score / Math.max(1, targetEntry.maxScore)) * 100 -
+        (baseEntry.score / Math.max(1, baseEntry.maxScore)) * 100;
+      const rounded = Math.round(exactDiff * 10) / 10;
+      rateDiff = Object.is(rounded, -0) || Math.abs(rounded) < 0.05 ? 0 : rounded;
+    }
+
+    return {
+      subjectKey,
+      subjectLabel,
+      hasBase: Boolean(baseEntry),
+      hasTarget: Boolean(targetEntry),
+      baseScore: baseEntry ? baseEntry.score : null,
+      baseMaxScore: baseEntry ? baseEntry.maxScore : null,
+      baseRate,
+      targetScore: targetEntry ? targetEntry.score : null,
+      targetMaxScore: targetEntry ? targetEntry.maxScore : null,
+      targetRate,
+      rateDiff,
+    };
+  });
 }
 
 /**

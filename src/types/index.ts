@@ -55,6 +55,15 @@ export interface SubjectScoreDetail {
   maxScore: number;
 }
 
+export interface GrowthRegistration {
+  baseTestId: string;
+  baseTestTitle: string;
+  targetTestId: string;
+  targetTestTitle: string;
+  growthRate: number;
+  registeredAt: string;
+}
+
 export interface TestRecord {
   id: string;
   testTitle: string;
@@ -68,6 +77,7 @@ export interface TestRecord {
   totalScore: number;
   totalMaxScore?: number;
   updatedAt?: string;
+  registeredGrowth?: GrowthRegistration;
 }
 
 export interface AnonymousRankItem {
@@ -127,6 +137,7 @@ export interface PersonalStanding {
   growthRateDelta?: number;
   growthRank?: number;
   baselineTestTitle?: string;
+  hasRegisteredGrowth?: boolean;
   hasDifferentMax?: boolean;
 }
 
@@ -199,6 +210,7 @@ export type AppTab =
   | 'home'
   | 'scores'
   | 'tests'
+  | 'compare'
   | 'quiz'
   | 'ai_analyzer'
   | 'periodic_predicted'

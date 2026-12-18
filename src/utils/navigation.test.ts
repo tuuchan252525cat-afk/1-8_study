@@ -100,3 +100,21 @@ test('getTabFromLocation and getAppBasePath support /admin routes', () => {
   globalThis.window.location.hash = '#/admin';
   assert.equal(getTabFromLocation(), 'admin');
 });
+
+test('getTabFromLocation, getAppBasePath, and getTabUrl support /compare routes', () => {
+  globalThis.window = {
+    location: {
+      pathname: '/1-8_study/compare',
+      search: '',
+      hash: '',
+    },
+  } as unknown as Window & typeof globalThis;
+
+  assert.equal(getAppBasePath(), '/1-8_study/');
+  assert.equal(getTabFromLocation(), 'compare');
+  assert.equal(getTabUrl('compare'), '/1-8_study/#/compare');
+
+  globalThis.window.location.pathname = '/';
+  globalThis.window.location.hash = '#/compare';
+  assert.equal(getTabFromLocation(), 'compare');
+});

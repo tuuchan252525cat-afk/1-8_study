@@ -10,6 +10,7 @@ import { MyPageView } from './components/MyPageView';
 import { EditManagementView } from './components/EditManagementView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { PeriodicPredictedQuestionsView } from './components/PeriodicPredictedQuestionsView';
+import { TestCompareView } from './components/TestCompareView';
 import { LoginView } from './components/LoginView';
 import { ReturnToHomeButton } from './components/SubViewHeader';
 import { ShieldCheck, AlertCircle, RefreshCw } from 'lucide-react';
@@ -56,6 +57,13 @@ const AppContent: React.FC = () => {
             {(currentTab === 'home' || currentTab === 'scores' || currentTab === 'tests') && (
               <>
                 <ScoreManagementView />
+                <ReturnToHomeButton />
+              </>
+            )}
+
+            {currentTab === 'compare' && (
+              <>
+                <TestCompareView />
                 <ReturnToHomeButton />
               </>
             )}

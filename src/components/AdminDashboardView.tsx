@@ -3,6 +3,15 @@ import { useApp } from '../context/AppContext';
 import { AdminTestSummary } from '../types';
 import { PUBLIC_TOP_LIMIT } from '../utils/privacyRankings';
 import {
+  DEFAULT_SUBJECTS,
+  DEFAULT_SUBJECT_MAX_SCORE,
+  DEFAULT_ENABLED_SUBJECT_LABELS,
+  FIVE_MAIN_SUBJECT_LABELS,
+  createDefaultSubjectMaxScores,
+  normalizeSubjectMaxScores,
+  normalizeEnabledSubjects,
+} from '../constants/subjects';
+import {
   ShieldCheck,
   Calendar,
   Plus,
@@ -11,6 +20,8 @@ import {
   Eye,
   EyeOff,
   Check,
+  CheckSquare,
+  Square,
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
@@ -20,7 +31,38 @@ import {
   Users,
   X,
   Loader2,
+  RotateCcw,
 } from 'lucide-react';
+
+const buildMaxInputDraft = (source?: Record<string, number>): Record<string, string> => {
+  const normalized = normalizeSubjectMaxScores(source);
+  const draft: Record<string, string> = {};
+  DEFAULT_SUBJECTS.forEach((subj) => {
+    draft[subj.label] = String(normalized[subj.label] ?? DEFAULT_SUBJECT_MAX_SCORE);
+  });
+  return draft;
+};
+
+const parseMaxInputDraft = (
+  draft: Record<string, string>,
+  enabledSubjects: string[]
+): { valid: boolean; invalidSubject?: string; map: Record<string, number> } => {
+  const enabledSet = new Set(enabledSubjects);
+  const map: Record<string, number> = createDefaultSubjectMaxScores();
+  for (const subj of DEFAULT_SUBJECTS) {
+    const raw = (draft[subj.label] ?? '').trim();
+    const parsed = Math.floor(Number(raw));
+    if (enabledSet.has(subj.label)) {
+      if (!raw || !Number.isFinite(parsed) || parsed < 1 || parsed > 10000) {
+        return { valid: false, invalidSubject: subj.label, map: createDefaultSubjectMaxScores() };
+      }
+      map[subj.label] = parsed;
+    } else if (raw && Number.isFinite(parsed) && parsed >= 1 && parsed <= 10000) {
+      map[subj.label] = parsed;
+    }
+  }
+  return { valid: true, map };
+};
 
 export const AdminDashboardView: React.FC = () => {
   const {
@@ -37,6 +79,12 @@ export const AdminDashboardView: React.FC = () => {
 
   const [newTestTitle, setNewTestTitle] = useState('');
   const [newTestDate, setNewTestDate] = useState('2026-11-15');
+  const [newMaxInputs, setNewMaxInputs] = useState<Record<string, string>>(() =>
+    buildMaxInputDraft()
+  );
+  const [newEnabledSubjects, setNewEnabledSubjects] = useState<string[]>(() => [
+    ...DEFAULT_ENABLED_SUBJECT_LABELS,
+  ]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSavingNew, setIsSavingNew] = useState(false);
   const [togglingTestKey, setTogglingTestKey] = useState<string | null>(null);
@@ -45,6 +93,12 @@ export const AdminDashboardView: React.FC = () => {
   const [editingTest, setEditingTest] = useState<AdminTestSummary | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftDate, setDraftDate] = useState('');
+  const [draftMaxInputs, setDraftMaxInputs] = useState<Record<string, string>>(() =>
+    buildMaxInputDraft()
+  );
+  const [draftEnabledSubjects, setDraftEnabledSubjects] = useState<string[]>(() => [
+    ...DEFAULT_ENABLED_SUBJECT_LABELS,
+  ]);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // Delete confirmation modal state
@@ -101,16 +155,45 @@ export const AdminDashboardView: React.FC = () => {
     }
   };
 
+  const toggleSubjectSelection = (
+    list: string[],
+    setList: React.Dispatch<React.SetStateAction<string[]>>,
+    label: string
+  ) => {
+    const set = new Set(list);
+    if (set.has(label)) {
+      set.delete(label);
+    } else {
+      set.add(label);
+    }
+    const ordered = DEFAULT_SUBJECTS.filter((s) => set.has(s.label)).map((s) => s.label);
+    setList(ordered);
+  };
+
   const handleAddTest = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newTestTitle.trim();
     if (!trimmed || isSavingNew) return;
+    if (newEnabledSubjects.length === 0) {
+      showNotice('対象教科を1つ以上選択してください。', 'error');
+      return;
+    }
+    const parsedMax = parseMaxInputDraft(newMaxInputs, newEnabledSubjects);
+    if (!parsedMax.valid) {
+      showNotice(
+        `「${parsedMax.invalidSubject}」の満点は1〜10000の数値で入力してください。`,
+        'error'
+      );
+      return;
+    }
     setIsSavingNew(true);
     try {
-      await addPeriodicTest(trimmed, newTestDate);
+      await addPeriodicTest(trimmed, newTestDate, parsedMax.map, newEnabledSubjects);
       setNewTestTitle('');
+      setNewMaxInputs(buildMaxInputDraft());
+      setNewEnabledSubjects([...DEFAULT_ENABLED_SUBJECT_LABELS]);
       showNotice(
-        `「${trimmed}」を非公開（集計中）ステータスで登録しました。`,
+        `「${trimmed}」を対象教科（${newEnabledSubjects.length}教科）と満点設定付き（非公開・集計中）で登録しました。`,
         'success'
       );
     } catch (err: any) {
@@ -144,16 +227,40 @@ export const AdminDashboardView: React.FC = () => {
     setEditingTest(test);
     setDraftTitle(test.title);
     setDraftDate(test.date || '');
+    setDraftMaxInputs(buildMaxInputDraft(test.subjectMaxScores));
+    setDraftEnabledSubjects(normalizeEnabledSubjects(test.enabledSubjects));
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTest || !draftTitle.trim() || isSavingEdit) return;
+    if (draftEnabledSubjects.length === 0) {
+      showNotice('対象教科を1つ以上選択してください。', 'error');
+      return;
+    }
+    const parsedMax = parseMaxInputDraft(draftMaxInputs, draftEnabledSubjects);
+    if (!parsedMax.valid) {
+      showNotice(
+        `「${parsedMax.invalidSubject}」の満点は1〜10000の数値で入力してください。`,
+        'error'
+      );
+      return;
+    }
     setIsSavingEdit(true);
     try {
-      await updatePeriodicTest(editingTest.id, editingTest.title, draftTitle.trim(), draftDate);
+      await updatePeriodicTest(
+        editingTest.id,
+        editingTest.title,
+        draftTitle.trim(),
+        draftDate,
+        parsedMax.map,
+        draftEnabledSubjects
+      );
       setEditingTest(null);
-      showNotice(`「${draftTitle.trim()}」のテスト情報を更新しました。`, 'success');
+      showNotice(
+        `「${draftTitle.trim()}」の対象教科（${draftEnabledSubjects.length}教科）と満点設定を更新しました。`,
+        'success'
+      );
     } catch (err: any) {
       showNotice(err?.message || 'テスト情報の更新に失敗しました。', 'error');
     } finally {
@@ -359,6 +466,43 @@ export const AdminDashboardView: React.FC = () => {
                             <span>提出件数: {test.submittedCount}件</span>
                           </span>
                         </div>
+                        {(() => {
+                          const normalized = normalizeSubjectMaxScores(test.subjectMaxScores);
+                          const enabledList = normalizeEnabledSubjects(test.enabledSubjects);
+                          const enabledSet = new Set(enabledList);
+                          const customOverrides = DEFAULT_SUBJECTS.filter(
+                            (s) =>
+                              enabledSet.has(s.label) &&
+                              normalized[s.label] !== DEFAULT_SUBJECT_MAX_SCORE
+                          );
+                          return (
+                            <div className="space-y-0.5 text-[11px] font-bold text-stone-500">
+                              <div>
+                                対象教科:{' '}
+                                <span className="text-slate-700 font-black">
+                                  {enabledList.length === DEFAULT_SUBJECTS.length
+                                    ? `全${DEFAULT_SUBJECTS.length}教科`
+                                    : `${enabledList.length}教科（${enabledList.join('・')}）`}
+                                </span>
+                              </div>
+                              <div>
+                                {customOverrides.length > 0 ? (
+                                  <span>
+                                    満点設定:{' '}
+                                    <span className="text-[#1c603a] font-black">
+                                      {customOverrides
+                                        .map((s) => `${s.label} ${normalized[s.label]}点`)
+                                        .join(' / ')}
+                                    </span>
+                                    （他{DEFAULT_SUBJECT_MAX_SCORE}点）
+                                  </span>
+                                ) : (
+                                  <span>満点設定: 対象教科すべて {DEFAULT_SUBJECT_MAX_SCORE}点満点</span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -452,6 +596,106 @@ export const AdminDashboardView: React.FC = () => {
               </div>
             </div>
 
+            {/* Per-Subject Enabled & Max Score Configuration */}
+            <div className="pt-3 border-t border-stone-200/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <span className="text-xs font-black text-slate-800 block">
+                    ◎ 対象教科の選択 ＆ 各教科の満点設定（選択中: {newEnabledSubjects.length}教科）
+                  </span>
+                  <span className="text-[11px] font-semibold text-stone-500">
+                    ※ 生徒の成績記録画面ではここで選択した対象教科と満点のみが表示されます。
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setNewEnabledSubjects([...FIVE_MAIN_SUBJECT_LABELS])}
+                    className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-stone-100 border border-stone-300 text-[11px] font-black text-slate-700 cursor-pointer transition-colors"
+                  >
+                    主要5教科
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewEnabledSubjects([...DEFAULT_ENABLED_SUBJECT_LABELS])}
+                    className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-stone-100 border border-stone-300 text-[11px] font-black text-slate-700 cursor-pointer transition-colors"
+                  >
+                    全教科
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewMaxInputs(buildMaxInputDraft())}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-stone-100 border border-stone-300 text-[11px] font-black text-slate-700 cursor-pointer transition-colors"
+                  >
+                    <RotateCcw className="w-3 h-3 text-[#1c603a]" />
+                    <span>すべて100点に戻す</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+                {DEFAULT_SUBJECTS.map((subj) => {
+                  const isEnabled = newEnabledSubjects.includes(subj.label);
+                  const raw = newMaxInputs[subj.label] ?? String(DEFAULT_SUBJECT_MAX_SCORE);
+                  const parsed = Math.floor(Number(raw));
+                  const isInvalid = isEnabled && (!raw.trim() || !Number.isFinite(parsed) || parsed < 1);
+                  return (
+                    <div
+                      key={subj.key}
+                      className={`p-2.5 rounded-2xl border transition-all ${
+                        isInvalid
+                          ? 'bg-white border-rose-400 ring-1 ring-rose-200'
+                          : isEnabled
+                          ? 'bg-white border-[#1c603a]/50 shadow-2xs'
+                          : 'bg-stone-100/70 border-stone-200 opacity-65'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleSubjectSelection(
+                            newEnabledSubjects,
+                            setNewEnabledSubjects,
+                            subj.label
+                          )
+                        }
+                        className="w-full flex items-center justify-between gap-1 text-left mb-1.5 cursor-pointer"
+                      >
+                        <span
+                          className={`text-[11px] font-black truncate ${
+                            isEnabled ? 'text-slate-900' : 'text-stone-500'
+                          }`}
+                        >
+                          {subj.label}
+                        </span>
+                        {isEnabled ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-[#1c603a] shrink-0" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                        )}
+                      </button>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={1}
+                          max={10000}
+                          disabled={!isEnabled}
+                          value={raw}
+                          onChange={(e) =>
+                            setNewMaxInputs((prev) => ({ ...prev, [subj.label]: e.target.value }))
+                          }
+                          aria-label={`${subj.label}の満点`}
+                          className="w-full min-w-0 text-center text-xs font-black border border-stone-300 rounded-xl py-1.5 px-1 bg-[#fdfbf7] focus:bg-white focus:outline-none focus:border-[#1c603a] tabular-nums disabled:bg-stone-100 disabled:text-stone-400"
+                          required={isEnabled}
+                        />
+                        <span className="text-[10px] font-bold text-stone-400 shrink-0">点</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="flex justify-end pt-1">
               <button
                 type="submit"
@@ -473,13 +717,13 @@ export const AdminDashboardView: React.FC = () => {
       {/* Edit Periodic Test Modal */}
       {editingTest && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn overflow-y-auto"
           onClick={() => !isSavingEdit && setEditingTest(null)}
         >
           <form
             onSubmit={handleSaveEdit}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-white rounded-3xl p-6 sm:p-7 shadow-2xl border border-stone-200 space-y-5"
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white rounded-3xl p-6 sm:p-7 shadow-2xl border border-stone-200 space-y-5 my-4"
           >
             <div className="flex items-center justify-between pb-3 border-b border-stone-100">
               <div className="flex items-center gap-2.5">
@@ -498,7 +742,7 @@ export const AdminDashboardView: React.FC = () => {
               </button>
             </div>
 
-            <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-black text-slate-700 mb-1.5">テスト名</label>
                 <input
@@ -520,7 +764,110 @@ export const AdminDashboardView: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2.5 pt-2">
+            {/* Edit Per-Subject Enabled & Max Scores */}
+            <div className="pt-3 border-t border-stone-100 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <span className="text-xs font-black text-slate-800 block">
+                    ◎ 対象教科の選択 ＆ 各教科の満点設定（選択中: {draftEnabledSubjects.length}教科）
+                  </span>
+                  <span className="text-[11px] font-semibold text-stone-500">
+                    ※ 変更して保存すると、生徒の入力画面の対象教科・提出済み得点率・ランキングも連動更新されます。
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setDraftEnabledSubjects([...FIVE_MAIN_SUBJECT_LABELS])}
+                    className="px-2.5 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-200 text-[11px] font-black text-slate-700 cursor-pointer transition-colors"
+                  >
+                    主要5教科
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDraftEnabledSubjects([...DEFAULT_ENABLED_SUBJECT_LABELS])}
+                    className="px-2.5 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-200 text-[11px] font-black text-slate-700 cursor-pointer transition-colors"
+                  >
+                    全教科
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDraftMaxInputs(buildMaxInputDraft())}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-200 text-[11px] font-black text-slate-700 cursor-pointer transition-colors"
+                  >
+                    <RotateCcw className="w-3 h-3 text-[#1c603a]" />
+                    <span>すべて100点に戻す</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {DEFAULT_SUBJECTS.map((subj) => {
+                  const isEnabled = draftEnabledSubjects.includes(subj.label);
+                  const raw = draftMaxInputs[subj.label] ?? String(DEFAULT_SUBJECT_MAX_SCORE);
+                  const parsed = Math.floor(Number(raw));
+                  const isInvalid = isEnabled && (!raw.trim() || !Number.isFinite(parsed) || parsed < 1);
+                  return (
+                    <div
+                      key={subj.key}
+                      className={`p-2.5 rounded-2xl border transition-all ${
+                        isInvalid
+                          ? 'bg-[#fdfbf7] border-rose-400 ring-1 ring-rose-200'
+                          : isEnabled
+                          ? 'bg-[#fdfbf7] border-[#1c603a]/50'
+                          : 'bg-stone-100/80 border-stone-200 opacity-65'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleSubjectSelection(
+                            draftEnabledSubjects,
+                            setDraftEnabledSubjects,
+                            subj.label
+                          )
+                        }
+                        className="w-full flex items-center justify-between gap-1 text-left mb-1.5 cursor-pointer"
+                      >
+                        <span
+                          className={`text-[11px] font-black truncate ${
+                            isEnabled ? 'text-slate-900' : 'text-stone-500'
+                          }`}
+                        >
+                          {subj.label}
+                        </span>
+                        {isEnabled ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-[#1c603a] shrink-0" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                        )}
+                      </button>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={1}
+                          max={10000}
+                          disabled={!isEnabled}
+                          value={raw}
+                          onChange={(e) =>
+                            setDraftMaxInputs((prev) => ({
+                              ...prev,
+                              [subj.label]: e.target.value,
+                            }))
+                          }
+                          aria-label={`${subj.label}の満点（編集）`}
+                          className="w-full min-w-0 text-center text-xs font-black border border-stone-300 rounded-xl py-1.5 px-1 bg-white focus:outline-none focus:border-[#1c603a] tabular-nums disabled:bg-stone-100 disabled:text-stone-400"
+                          required={isEnabled}
+                        />
+                        <span className="text-[10px] font-bold text-stone-400 shrink-0">点</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-stone-100">
               <button
                 type="button"
                 disabled={isSavingEdit}

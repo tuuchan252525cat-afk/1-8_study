@@ -1,8 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../context/AppContext';
-import { X, Check, Edit3, CheckSquare, Square, Plus, Trash2, AlertCircle } from 'lucide-react';
+import { X, Check, Edit3, AlertCircle } from 'lucide-react';
 import { SubjectScores } from '../types';
-import { getDefaultMaxScore } from '../constants/subjects';
+import {
+  DEFAULT_SUBJECT_MAX_SCORE,
+  getEnabledSubjectOptions,
+  getOfficialSubjectMaxScore,
+  getSubjectBadgeStyle,
+} from '../constants/subjects';
 
 interface Props {
   isOpen: boolean;
@@ -12,57 +17,82 @@ interface Props {
 export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const {
     availableTestTitles,
+    periodicTests,
     activeTestTitle,
     saveMyScore,
     testRecords,
     currentStudent,
-    allSubjects,
-    addCustomSubject,
-    deleteCustomSubject,
   } = useApp();
 
   const [testTitle, setTestTitle] = useState(activeTestTitle || availableTestTitles[0] || '');
   const [testDate, setTestDate] = useState('2026-10-18');
 
-  // New Custom Subject inline modal state
-  const [isAddSubjectOpen, setIsAddSubjectOpen] = useState(false);
-  const [customSubjectInput, setCustomSubjectInput] = useState('');
-  const [customSubjectMaxInput, setCustomSubjectMaxInput] = useState('100');
-
-  // Track which subjects are included in this test
-  const [selectedSubjects, setSelectedSubjects] = useState<Record<string, boolean>>({
-    japanese: true,
-    math: true,
-    english: true,
-    geography: true,
-    history: true,
-  });
-
-  const [subjectScores, setSubjectScores] = useState<Record<string, number>>({
-    japanese: 80,
-    math: 85,
-    english: 88,
-    geography: 75,
-    history: 78,
-  });
-
-  const [subjectMaxScores, setSubjectMaxScores] = useState<Record<string, number>>({
-    japanese: 100,
-    math: 100,
-    english: 100,
-    geography: 100,
-    history: 100,
-  });
-
+  const [subjectScores, setSubjectScores] = useState<Record<string, number>>({});
   // Draft input strings so users can clear & retype numbers cleanly without jumping
   const [scoreInputs, setScoreInputs] = useState<Record<string, string>>({});
-  const [maxScoreInputs, setMaxScoreInputs] = useState<Record<string, string>>({});
 
   const [validationNotice, setValidationNotice] = useState<string | null>(null);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
-  // Track last initialized context so adding a custom subject doesn't reset unsaved edits
   const lastInitKeyRef = useRef<string>('');
+
+  const selectedSchedule = useMemo(
+    () => periodicTests.find((p) => p.title.trim() === testTitle.trim()),
+    [periodicTests, testTitle]
+  );
+
+  const existingRecord = useMemo(
+    () =>
+      currentStudent
+        ? testRecords.find(
+            (r) => r.testTitle === testTitle && r.studentNumber === currentStudent.attendanceNumber
+          )
+        : undefined,
+    [testRecords, testTitle, currentStudent]
+  );
+
+  // Target subjects are strictly fixed to the admin-configured schedule.
+  // For legacy tests without an admin schedule yet, keep already-registered subjects if present.
+  const targetSubjects = useMemo(() => {
+    if (selectedSchedule) {
+      return getEnabledSubjectOptions(selectedSchedule.enabledSubjects);
+    }
+    if (existingRecord?.scores) {
+      const registeredKeys = new Set(
+        Object.entries(existingRecord.scores)
+          .filter(([, v]) => v !== undefined && v !== null)
+          .map(([k]) => k)
+      );
+      if (registeredKeys.size > 0) {
+        const standardMatches = getEnabledSubjectOptions(undefined).filter((s) =>
+          registeredKeys.has(s.key)
+        );
+        const extraRegistered = (existingRecord.subjectDetails || [])
+          .filter((d) => registeredKeys.has(d.subjectKey) && !standardMatches.some((s) => s.key === d.subjectKey))
+          .map((d) => ({
+            key: d.subjectKey,
+            label: d.subject || d.subjectKey,
+            shortLabel: (d.subject || d.subjectKey).slice(0, 1) || '他',
+            isCustom: true,
+          }));
+        const combined = [...standardMatches, ...extraRegistered];
+        if (combined.length > 0) return combined;
+      }
+    }
+    return getEnabledSubjectOptions(undefined);
+  }, [selectedSchedule, existingRecord]);
+
+  const getSubjectOfficialMax = (subjKey: string, subjLabel: string) => {
+    if (selectedSchedule?.subjectMaxScores) {
+      return getOfficialSubjectMaxScore(selectedSchedule.subjectMaxScores, subjKey, subjLabel);
+    }
+    const existingDetailMax = existingRecord?.subjectDetails?.find(
+      (d) => d.subjectKey === subjKey || d.subject === subjLabel
+    )?.maxScore;
+    const storedMax = existingRecord?.maxScores?.[subjKey as keyof SubjectScores] ?? existingDetailMax;
+    const parsed = Math.floor(Number(storedMax));
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_SUBJECT_MAX_SCORE;
+  };
 
   // Reset initialization marker when modal closes
   useEffect(() => {
@@ -72,7 +102,7 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
     }
   }, [isOpen]);
 
-  // Keep selected testTitle strictly synchronized with availableTestTitles (never keep a deleted test)
+  // Keep selected testTitle strictly synchronized with availableTestTitles
   useEffect(() => {
     if (availableTestTitles.length === 0) {
       if (testTitle !== '') setTestTitle('');
@@ -87,104 +117,78 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
     }
   }, [isOpen, availableTestTitles, activeTestTitle, testTitle]);
 
-  // Sync scores, maxScores, and subject selection when modal opens or testTitle / student changes
+  // Sync score inputs when modal opens or selected test / student / schedule changes
   useEffect(() => {
     if (!isOpen || !currentStudent) return;
 
-    const existing = testRecords.find(
-      (r) => r.testTitle === testTitle && r.studentNumber === currentStudent.attendanceNumber
-    );
-    const initKey = `${testTitle}::${currentStudent.attendanceNumber}::${existing?.updatedAt || existing?.id || 'none'}`;
+    const enabledSig = targetSubjects.map((s) => s.key).join(',');
+    const initKey = `${testTitle}::${currentStudent.attendanceNumber}::${
+      existingRecord?.updatedAt || existingRecord?.id || 'none'
+    }::${enabledSig}`;
     if (lastInitKeyRef.current === initKey) {
-      // Only ensure any newly added custom subjects exist in maps without resetting user edits
-      setSubjectScores((prev) => {
-        const next = { ...prev };
-        allSubjects.forEach((s) => {
-          if (next[s.key] === undefined) next[s.key] = 80;
-        });
-        return next;
-      });
-      setSubjectMaxScores((prev) => {
-        const next = { ...prev };
-        allSubjects.forEach((s) => {
-          if (next[s.key] === undefined) {
-            next[s.key] = getDefaultMaxScore(s.key);
-          }
-        });
-        return next;
-      });
       return;
     }
 
     lastInitKeyRef.current = initKey;
 
-    const newSel: Record<string, boolean> = {};
-    const newScores: Record<string, number> = {};
-    const newMaxScores: Record<string, number> = {};
-    const newScoreInputs: Record<string, string> = {};
-    const newMaxInputs: Record<string, string> = {};
-
-    if (existing && existing.scores) {
-      if (existing.testDate) {
-        setTestDate(existing.testDate);
-      }
-      allSubjects.forEach((subj) => {
-        const val = existing.scores[subj.key as keyof SubjectScores];
-        const detailMax = existing.subjectDetails?.find(
-          (d) => d.subjectKey === subj.key || d.subject === subj.label
-        )?.maxScore;
-        const storedMax = existing.maxScores?.[subj.key as keyof SubjectScores] ?? detailMax;
-        const resolvedMax =
-          storedMax !== undefined && storedMax !== null && Number(storedMax) >= 1
-            ? Math.floor(Number(storedMax))
-            : getDefaultMaxScore(subj.key);
-
-        if (val !== undefined && val !== null) {
-          const clampedScore = Math.max(0, Math.min(resolvedMax, Number(val)));
-          newSel[subj.key] = true;
-          newScores[subj.key] = clampedScore;
-          newMaxScores[subj.key] = resolvedMax;
-          newScoreInputs[subj.key] = String(clampedScore);
-          newMaxInputs[subj.key] = String(resolvedMax);
-        } else {
-          const defaultMax = getDefaultMaxScore(subj.key);
-          newSel[subj.key] = false;
-          newScores[subj.key] = 80;
-          newMaxScores[subj.key] = defaultMax;
-          newScoreInputs[subj.key] = '80';
-          newMaxInputs[subj.key] = String(defaultMax);
-        }
-      });
-    } else {
-      // Default selection (5 main subjects, all default to 100 max score)
-      allSubjects.forEach((subj) => {
-        const isDefaultMain = ['japanese', 'math', 'english', 'geography', 'history'].includes(subj.key);
-        const defaultMax = getDefaultMaxScore(subj.key);
-        newSel[subj.key] = isDefaultMain;
-        newScores[subj.key] = 80;
-        newMaxScores[subj.key] = defaultMax;
-        newScoreInputs[subj.key] = '80';
-        newMaxInputs[subj.key] = String(defaultMax);
-      });
+    if (existingRecord?.testDate) {
+      setTestDate(existingRecord.testDate);
+    } else if (selectedSchedule?.date) {
+      setTestDate(selectedSchedule.date);
     }
 
-    setSelectedSubjects(newSel);
+    const newScores: Record<string, number> = {};
+    const newScoreInputs: Record<string, string> = {};
+
+    targetSubjects.forEach((subj) => {
+      const officialMax = getSubjectOfficialMax(subj.key, subj.label);
+      const val = existingRecord?.scores?.[subj.key as keyof SubjectScores];
+      if (val !== undefined && val !== null) {
+        const clampedScore = Math.max(0, Math.min(officialMax, Math.floor(Number(val) || 0)));
+        newScores[subj.key] = clampedScore;
+        newScoreInputs[subj.key] = String(clampedScore);
+      } else {
+        newScores[subj.key] = 0;
+        newScoreInputs[subj.key] = '';
+      }
+    });
+
     setSubjectScores(newScores);
-    setSubjectMaxScores(newMaxScores);
     setScoreInputs(newScoreInputs);
-    setMaxScoreInputs(newMaxInputs);
     setValidationNotice(null);
-  }, [isOpen, testTitle, testRecords, currentStudent, allSubjects]);
+  }, [isOpen, testTitle, existingRecord, currentStudent, selectedSchedule, targetSubjects]);
+
+  // Clamp edited scores only when an admin schedule explicitly specifies max scores
+  useEffect(() => {
+    if (!isOpen || !selectedSchedule?.subjectMaxScores) return;
+    setSubjectScores((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      targetSubjects.forEach((subj) => {
+        const officialMax = getSubjectOfficialMax(subj.key, subj.label);
+        if ((next[subj.key] ?? 0) > officialMax) {
+          next[subj.key] = officialMax;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+    setScoreInputs((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      targetSubjects.forEach((subj) => {
+        const officialMax = getSubjectOfficialMax(subj.key, subj.label);
+        const raw = next[subj.key];
+        if (raw !== undefined && raw !== '' && Number(raw) > officialMax) {
+          next[subj.key] = String(officialMax);
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [isOpen, selectedSchedule?.subjectMaxScores, targetSubjects]);
 
   if (!isOpen) return null;
-
-  const toggleSubjectSelection = (key: string) => {
-    setSelectedSubjects((prev) => ({
-      ...prev,
-      [key]: !prev[key],
-    }));
-    setValidationNotice(null);
-  };
 
   const handleScoreInputChange = (key: string, raw: string, label: string) => {
     if (raw === '') {
@@ -197,7 +201,7 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
     const parsed = Number(raw);
     if (!Number.isFinite(parsed)) return;
 
-    const maxVal = Math.max(1, subjectMaxScores[key] ?? getDefaultMaxScore(key));
+    const maxVal = getSubjectOfficialMax(key, label);
     if (parsed < 0) {
       setSubjectScores((prev) => ({ ...prev, [key]: 0 }));
       setScoreInputs((prev) => ({ ...prev, [key]: '0' }));
@@ -208,7 +212,9 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
     if (parsed > maxVal) {
       setSubjectScores((prev) => ({ ...prev, [key]: maxVal }));
       setScoreInputs((prev) => ({ ...prev, [key]: String(maxVal) }));
-      setValidationNotice(`「${label}」の得点が満点（${maxVal}点）を超えたため、上限値（${maxVal}点）に調整しました。`);
+      setValidationNotice(
+        `「${label}」の得点が満点（${maxVal}点）を超えたため、上限値（${maxVal}点）に調整しました。`
+      );
       return;
     }
 
@@ -220,156 +226,59 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
 
   const handleScoreBlur = (key: string) => {
     const raw = scoreInputs[key];
-    if (raw === undefined || raw === '') {
-      setScoreInputs((prev) => ({ ...prev, [key]: '0' }));
+    if (raw === undefined || raw.trim() === '') {
+      setScoreInputs((prev) => ({ ...prev, [key]: '' }));
       setSubjectScores((prev) => ({ ...prev, [key]: 0 }));
-    }
-  };
-
-  const handleMaxScoreInputChange = (key: string, raw: string, label: string) => {
-    setMaxScoreInputs((prev) => ({ ...prev, [key]: raw }));
-
-    if (raw === '') {
-      setValidationNotice(`「${label}」の満点は1以上の数値を入力してください。`);
       return;
     }
-
     const parsed = Math.floor(Number(raw));
-    if (!Number.isFinite(parsed)) return;
-
-    if (parsed < 1) {
-      setValidationNotice(`「${label}」の満点は1以上の数値のみ設定できます。`);
-      return;
-    }
-
-    setSubjectMaxScores((prev) => ({ ...prev, [key]: parsed }));
-
-    // Clamp existing score if it now exceeds the reduced maxScore
-    const currentScore = subjectScores[key] ?? 0;
-    if (currentScore > parsed) {
-      setSubjectScores((prev) => ({ ...prev, [key]: parsed }));
-      setScoreInputs((prev) => ({ ...prev, [key]: String(parsed) }));
-      setValidationNotice(
-        `「${label}」の満点を${parsed}点に変更したため、得点を上限の${parsed}点に調整しました。`
-      );
-    } else {
-      setValidationNotice(null);
+    if (Number.isFinite(parsed)) {
+      setScoreInputs((prev) => ({ ...prev, [key]: String(Math.max(0, parsed)) }));
     }
   };
 
-  const handleMaxScoreBlur = (key: string) => {
-    const raw = maxScoreInputs[key];
-    const parsed = Math.floor(Number(raw));
-    if (raw === undefined || raw === '' || !Number.isFinite(parsed) || parsed < 1) {
-      const fallback = raw === '' ? 100 : 1;
-      setSubjectMaxScores((prev) => ({ ...prev, [key]: fallback }));
-      setMaxScoreInputs((prev) => ({ ...prev, [key]: String(fallback) }));
-      if ((subjectScores[key] ?? 0) > fallback) {
-        setSubjectScores((prev) => ({ ...prev, [key]: fallback }));
-        setScoreInputs((prev) => ({ ...prev, [key]: String(fallback) }));
-      }
-      setValidationNotice(null);
-    } else {
-      setMaxScoreInputs((prev) => ({ ...prev, [key]: String(parsed) }));
-    }
-  };
+  const targetCount = targetSubjects.length;
 
-  // User adds custom subject
-  const handleCreateCustomSubject = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = customSubjectInput.trim();
-    if (!trimmed) return;
-
-    const parsedMax = Math.floor(Number(customSubjectMaxInput));
-    const initialMax = Number.isFinite(parsedMax) && parsedMax >= 1 ? parsedMax : 100;
-
-    const newOption = addCustomSubject(trimmed);
-    const resolvedMax = initialMax;
-    const initialScore = Math.min(80, resolvedMax);
-
-    // Automatically check & initialize score + maxScore for new custom subject
-    setSelectedSubjects((prev) => ({ ...prev, [newOption.key]: true }));
-    setSubjectMaxScores((prev) => ({ ...prev, [newOption.key]: resolvedMax }));
-    setMaxScoreInputs((prev) => ({ ...prev, [newOption.key]: String(resolvedMax) }));
-    setSubjectScores((prev) => ({ ...prev, [newOption.key]: initialScore }));
-    setScoreInputs((prev) => ({ ...prev, [newOption.key]: String(initialScore) }));
-
-    setCustomSubjectInput('');
-    setCustomSubjectMaxInput('100');
-    setIsAddSubjectOpen(false);
-    setValidationNotice(null);
-  };
-
-  // Presets
-  const selectAll = () => {
-    const newSel: Record<string, boolean> = {};
-    allSubjects.forEach((s) => { newSel[s.key] = true; });
-    setSelectedSubjects(newSel);
-    setValidationNotice(null);
-  };
-
-  const selectFiveMain = () => {
-    const newSel: Record<string, boolean> = {};
-    allSubjects.forEach((s) => {
-      newSel[s.key] = ['japanese', 'math', 'english', 'geography', 'history'].includes(s.key);
-    });
-    setSelectedSubjects(newSel);
-    setValidationNotice(null);
-  };
-
-  // Calculate totals for active selected subjects only
-  const activeSubjects = allSubjects.filter((s) => selectedSubjects[s.key]);
-  const activeKeys = activeSubjects.map((s) => s.key);
-  const activeCount = activeKeys.length;
-
-  const hasInvalidMax = activeSubjects.some((subj) => {
-    const raw = maxScoreInputs[subj.key];
-    if (raw === '') return true;
-    if (raw !== undefined) {
-      const n = Math.floor(Number(raw));
-      return !Number.isFinite(n) || n < 1;
-    }
-    return (subjectMaxScores[subj.key] ?? getDefaultMaxScore(subj.key)) < 1;
-  });
-
-  const maxTotalScore = activeKeys.reduce<number>(
-    (acc, k) => acc + Math.max(1, subjectMaxScores[k] ?? getDefaultMaxScore(k)),
+  const maxTotalScore = targetSubjects.reduce<number>(
+    (acc, subj) => acc + getSubjectOfficialMax(subj.key, subj.label),
     0
   );
 
-  const currentTotalScore = activeKeys.reduce<number>(
-    (acc, k) =>
+  const currentTotalScore = targetSubjects.reduce<number>(
+    (acc, subj) =>
       acc +
       Math.min(
-        subjectScores[k] ?? 0,
-        Math.max(1, subjectMaxScores[k] ?? getDefaultMaxScore(k))
+        subjectScores[subj.key] ?? 0,
+        getSubjectOfficialMax(subj.key, subj.label)
       ),
     0
   );
 
+  const liveScoreRate =
+    maxTotalScore > 0 ? Math.round((currentTotalScore / maxTotalScore) * 1000) / 10 : 0;
+  const liveAverageScore =
+    targetCount > 0 ? Math.round((currentTotalScore / targetCount) * 10) / 10 : 0;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!testTitle || !availableTestTitles.includes(testTitle)) {
-      setValidationNotice('対象の定期テストが選択されていません。管理者によりテストが登録されるのをお待ちください。');
+      setValidationNotice(
+        '対象の定期テストが選択されていません。管理者によりテストが登録されるのをお待ちください。'
+      );
       return;
     }
-    if (activeCount === 0) {
-      setValidationNotice('少なくとも1教科を選択してください。');
-      return;
-    }
-
-    if (hasInvalidMax) {
-      setValidationNotice('選択中の教科の満点はすべて1以上の数値を入力してください。');
+    if (targetCount === 0) {
+      setValidationNotice('対象教科が設定されていません。管理者の設定をお待ちください。');
       return;
     }
 
     const finalScores: SubjectScores = {};
     const finalMaxScores: SubjectScores = {};
-    activeKeys.forEach((key) => {
-      const maxVal = Math.max(1, Math.floor(subjectMaxScores[key] ?? getDefaultMaxScore(key)));
-      const scoreVal = Math.max(0, Math.min(maxVal, Math.floor(subjectScores[key] ?? 0)));
-      finalScores[key as keyof SubjectScores] = scoreVal;
-      finalMaxScores[key as keyof SubjectScores] = maxVal;
+    targetSubjects.forEach((subj) => {
+      const maxVal = getSubjectOfficialMax(subj.key, subj.label);
+      const scoreVal = Math.max(0, Math.min(maxVal, Math.floor(subjectScores[subj.key] ?? 0)));
+      finalScores[subj.key as keyof SubjectScores] = scoreVal;
+      finalMaxScores[subj.key as keyof SubjectScores] = maxVal;
     });
 
     saveMyScore(testTitle, testDate, finalScores, finalMaxScores);
@@ -382,8 +291,9 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs overflow-y-auto">
-      <div className="relative w-full max-w-2xl bg-white rounded-3xl p-6 sm:p-7 shadow-xl border border-stone-200/90 my-8">
+      <div className="relative w-full max-w-2xl max-h-[92vh] overflow-y-auto bg-[#fdfbf7] rounded-3xl p-5 sm:p-7 shadow-xl border border-stone-200/90 my-4">
         <button
+          type="button"
           onClick={onClose}
           className="absolute top-5 right-5 p-2 text-stone-400 hover:text-slate-800 rounded-full hover:bg-stone-100 transition-colors cursor-pointer"
           aria-label="閉じる"
@@ -391,265 +301,172 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
           <X className="w-5 h-5" />
         </button>
 
-        <div className="flex items-center gap-2.5 mb-1.5">
-          <div className="w-9 h-9 rounded-2xl bg-[#1c603a] text-white flex items-center justify-center font-black shadow-2xs">
+        <div className="flex items-center gap-3 mb-2 pr-10">
+          <div className="w-10 h-10 rounded-2xl bg-[#1c603a] text-white flex items-center justify-center font-black shadow-2xs shrink-0">
             <Edit3 className="w-4 h-4" />
           </div>
           <div>
-            <h2 className="text-lg font-black text-slate-900">成績記録・教科追加選択</h2>
-            <div className="text-[11px] font-black text-[#1c603a]">
-              ◎ 1-8 SITE · SCORE MANAGEMENT
+            <h2 className="text-lg sm:text-xl font-black text-slate-900">成績を記録・入力</h2>
+            <div className="text-[11px] font-black text-[#1c603a] tracking-wide">
+              ◎ 1-8 SITE · SCORE RECORDING
             </div>
           </div>
         </div>
 
-        <p className="text-xs text-stone-500 mb-4 leading-relaxed font-medium">
-          テストに含まれる教科を選択し、得点と満点（初期値100点）を入力してください。各教科ごとに満点を自由に変更できます。
+        <p className="text-xs text-stone-500 mb-5 leading-relaxed font-medium">
+          対象テストの各教科の得点を入力してください。（教科・満点は管理者の設定に準拠します）
         </p>
 
         <form onSubmit={handleSubmit} className="space-y-5">
-          {/* Test Selector */}
-          <div>
-            <label className="block text-xs font-black text-slate-700 mb-1.5">対象の定期テスト・模試</label>
-            <select
-              value={testTitle}
-              onChange={(e) => setTestTitle(e.target.value)}
-              disabled={availableTestTitles.length === 0}
-              className="w-full text-xs font-black border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] focus:bg-white focus:outline-none focus:border-[#1c603a] cursor-pointer shadow-2xs disabled:opacity-60"
-            >
-              {availableTestTitles.length === 0 ? (
-                <option value="">テストがまだ登録されていません（管理者の登録をお待ちください）</option>
-              ) : (
-                availableTestTitles.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
+          {/* Top Test & Date Selectors */}
+          <div className="bg-white rounded-2xl p-4 border border-stone-200/90 shadow-2xs grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-black text-slate-700 mb-1.5">
+                対象の定期テスト・模試
+              </label>
+              <select
+                value={testTitle}
+                onChange={(e) => setTestTitle(e.target.value)}
+                disabled={availableTestTitles.length === 0}
+                className="w-full text-xs sm:text-sm font-black border border-stone-300 rounded-xl p-2.5 bg-[#fdfbf7] focus:bg-white focus:outline-none focus:border-[#1c603a] cursor-pointer disabled:opacity-60"
+              >
+                {availableTestTitles.length === 0 ? (
+                  <option value="">テストがまだ登録されていません</option>
+                ) : (
+                  availableTestTitles.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
 
-          {/* Test Date & Dynamic Total Card */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-black text-slate-700 mb-1.5">実施日</label>
               <input
                 type="date"
                 value={testDate}
                 onChange={(e) => setTestDate(e.target.value)}
-                className="w-full text-xs font-bold border border-stone-300 rounded-2xl p-3 bg-[#fdfbf7] focus:bg-white focus:outline-none focus:border-[#1c603a] shadow-2xs"
+                className="w-full text-xs sm:text-sm font-bold border border-stone-300 rounded-xl p-2.5 bg-[#fdfbf7] focus:bg-white focus:outline-none focus:border-[#1c603a]"
                 required
               />
             </div>
+          </div>
 
-            {/* Dynamic Total Score Box */}
-            <div className="bg-[#1c603a] text-white rounded-2xl p-3.5 flex flex-col justify-center border border-[#185533] shadow-xs">
-              <div className="flex items-center justify-between text-[11px] text-emerald-100 mb-0.5">
-                <span className="font-black text-amber-300">◎ 合計得点</span>
-                <span className="font-bold text-emerald-100">
-                  {activeCount} 教科選択中
-                </span>
-              </div>
-              <div className="text-2xl font-black tabular-nums">
+          {/* Live Summary Card: Total, Score Rate, All-Subject Average */}
+          <div className="bg-[#1c603a] text-white rounded-2xl p-4 sm:p-5 border border-[#185533] shadow-xs space-y-2.5">
+            <div className="flex items-center justify-between text-xs text-emerald-100">
+              <span className="font-black text-amber-300">◎ 合計得点（リアルタイム集計）</span>
+              <span className="font-black bg-white/15 px-2.5 py-0.5 rounded-full text-[11px] tabular-nums">
+                対象 {targetCount}教科
+              </span>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
+              <div className="text-2xl sm:text-3xl font-black tabular-nums tracking-tight">
                 {currentTotalScore}{' '}
-                <span className="text-xs font-bold text-emerald-200">
+                <span className="text-xs sm:text-sm font-bold text-emerald-200">
                   / {maxTotalScore}点満点
                 </span>
               </div>
+
+              <div className="flex items-center gap-3 text-xs font-bold text-emerald-100 tabular-nums">
+                <span className="bg-black/15 px-2.5 py-1 rounded-xl">
+                  得点率 <strong className="text-white font-black">{liveScoreRate.toFixed(1)}%</strong>
+                </span>
+                <span className="bg-black/15 px-2.5 py-1 rounded-xl">
+                  全教科平均 <strong className="text-white font-black">{liveAverageScore.toFixed(1)}点</strong>
+                </span>
+              </div>
             </div>
           </div>
 
-          {/* Subject Selection Presets & Add Button */}
-          <div className="space-y-2 pt-2 border-t border-stone-100">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          {validationNotice && (
+            <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{validationNotice}</span>
+            </div>
+          )}
+
+          {/* Horizontal Card List of Admin-Configured Subjects */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between px-1">
               <span className="text-xs font-black text-slate-800">
-                ◎ テスト教科の選択 ＆ 得点・満点入力
+                ◎ 対象教科の得点入力（全{targetCount}教科）
               </span>
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                <button
-                  type="button"
-                  onClick={selectFiveMain}
-                  className="px-3 py-1.5 text-[11px] font-black rounded-xl bg-stone-100 hover:bg-stone-200 text-slate-700 transition-colors shrink-0 cursor-pointer border border-stone-200"
-                >
-                  主要5教科
-                </button>
-                <button
-                  type="button"
-                  onClick={selectAll}
-                  className="px-3 py-1.5 text-[11px] font-black rounded-xl bg-stone-100 hover:bg-stone-200 text-slate-700 transition-colors shrink-0 cursor-pointer border border-stone-200"
-                >
-                  全教科選択
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsAddSubjectOpen(true)}
-                  className="px-3 py-1.5 text-[11px] font-black rounded-xl bg-[#1c603a] hover:bg-[#154a2c] text-white transition-colors shrink-0 cursor-pointer flex items-center gap-1 shadow-2xs"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  教科を追加
-                </button>
-              </div>
+              <span className="text-[11px] font-bold text-stone-500">
+                ※ 0〜満点の範囲で入力
+              </span>
             </div>
 
-            {validationNotice && (
-              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-bold flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>{validationNotice}</span>
+            {targetSubjects.length === 0 ? (
+              <div className="p-6 text-center rounded-2xl bg-white border border-dashed border-stone-300 text-xs font-bold text-stone-500">
+                対象教科が設定されていません。管理者の設定をお待ちください。
               </div>
-            )}
+            ) : (
+              <div className="space-y-2.5 sm:space-y-3">
+                {targetSubjects.map((subj) => {
+                  const maxVal = getSubjectOfficialMax(subj.key, subj.label);
+                  const badge = getSubjectBadgeStyle(subj.key);
 
-            {/* Modal to create a new custom subject */}
-            {isAddSubjectOpen && (
-              <div className="bg-[#fdfbf7] p-4 rounded-2xl border-2 border-[#1c603a] space-y-2.5 my-2 animate-fadeIn shadow-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black text-[#1c603a]">
-                    ◎ 新しい独自の教科を追加登録
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setIsAddSubjectOpen(false)}
-                    className="text-stone-400 hover:text-slate-800 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <input
-                    type="text"
-                    placeholder="例: 情報Ⅰ、保健体育、プログラミング"
-                    value={customSubjectInput}
-                    onChange={(e) => setCustomSubjectInput(e.target.value)}
-                    className="flex-1 text-xs border border-stone-300 rounded-xl p-2.5 bg-white font-bold focus:outline-none focus:border-[#1c603a]"
-                    autoFocus
-                  />
-                  <div className="flex items-center gap-2">
-                    <div className="flex items-center gap-1 bg-white border border-stone-300 rounded-xl px-2.5 py-1.5">
-                      <span className="text-[11px] font-bold text-stone-500 shrink-0">満点</span>
-                      <input
-                        type="number"
-                        min={1}
-                        value={customSubjectMaxInput}
-                        onChange={(e) => setCustomSubjectMaxInput(e.target.value)}
-                        className="w-14 text-center text-xs font-black focus:outline-none tabular-nums"
-                        aria-label="追加教科の満点"
-                      />
-                      <span className="text-[11px] font-bold text-stone-400 shrink-0">点</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleCreateCustomSubject}
-                      className="px-4 py-2.5 bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black rounded-xl shadow-xs transition-colors shrink-0 cursor-pointer"
+                  return (
+                    <div
+                      key={subj.key}
+                      className="bg-white rounded-2xl p-3.5 sm:p-4 border border-stone-200/90 shadow-2xs flex items-center gap-3.5 sm:gap-4 transition-all focus-within:border-[#1c603a] focus-within:ring-2 focus-within:ring-[#1c603a]/15"
                     >
-                      追加する
-                    </button>
-                  </div>
-                </div>
+                      {/* Left: Rounded-square pastel badge */}
+                      <div
+                        className={`w-16 h-16 sm:w-18 sm:h-18 rounded-xl border shrink-0 flex flex-col items-center justify-center font-black shadow-2xs ${badge.badgeClass}`}
+                      >
+                        <span className="text-[10px] tracking-wider font-extrabold uppercase opacity-80 leading-none">
+                          {badge.code}
+                        </span>
+                        <span className="text-sm sm:text-base font-black mt-1 leading-tight">
+                          {badge.shortName}
+                        </span>
+                      </div>
+
+                      {/* Center: Subject name + official max sub-label */}
+                      <div className="flex-1 min-w-0">
+                        <div className="text-base sm:text-lg font-black text-slate-900 truncate">
+                          {subj.label}
+                        </div>
+                        <div className="text-xs font-bold text-stone-500 mt-0.5 tabular-nums">
+                          満点：{maxVal}点（管理者設定）
+                        </div>
+                      </div>
+
+                      {/* Right: Tap-friendly numeric input + fixed denominator */}
+                      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          max={maxVal}
+                          placeholder="0"
+                          value={scoreInputs[subj.key] ?? ''}
+                          onChange={(e) =>
+                            handleScoreInputChange(subj.key, e.target.value, subj.label)
+                          }
+                          onBlur={() => handleScoreBlur(subj.key)}
+                          onFocus={(e) => e.currentTarget.select()}
+                          aria-label={`${subj.label}の得点`}
+                          className="w-20 sm:w-24 text-center text-base sm:text-lg font-black text-slate-900 border-2 border-stone-200 rounded-xl py-2 px-2 bg-[#fdfbf7] focus:bg-white focus:outline-none focus:border-[#1c603a] tabular-nums transition-colors"
+                        />
+                        <span className="text-xs sm:text-sm font-black text-stone-600 tabular-nums whitespace-nowrap select-none">
+                          / {maxVal}点
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
-
-            {/* Subject Grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-              {allSubjects.map((subj) => {
-                const isChecked = Boolean(selectedSubjects[subj.key]);
-                const scoreVal = subjectScores[subj.key] ?? 0;
-                const maxVal = subjectMaxScores[subj.key] ?? getDefaultMaxScore(subj.key);
-                const rawMaxStr = maxScoreInputs[subj.key];
-                const isMaxInvalid =
-                  rawMaxStr === '' ||
-                  (rawMaxStr !== undefined && (!Number.isFinite(Number(rawMaxStr)) || Number(rawMaxStr) < 1));
-
-                return (
-                  <div
-                    key={subj.key}
-                    className={`p-2.5 sm:p-3 rounded-2xl border transition-all relative group ${
-                      isChecked
-                        ? isMaxInvalid
-                          ? 'bg-white border-rose-400 ring-2 ring-rose-200 shadow-xs'
-                          : 'bg-white border-[#1c603a] ring-2 ring-[#1c603a]/20 shadow-xs'
-                        : 'bg-[#fdfbf7] border-stone-200 opacity-60'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-2">
-                      <button
-                        type="button"
-                        onClick={() => toggleSubjectSelection(subj.key)}
-                        className="flex-1 flex items-center justify-between text-left cursor-pointer mr-1 min-w-0"
-                      >
-                        <span
-                          className={`text-xs font-black line-clamp-1 transition-colors ${
-                            isChecked ? 'text-slate-900' : 'text-stone-500'
-                          }`}
-                        >
-                          {subj.label}
-                        </span>
-                        {isChecked ? (
-                          <CheckSquare className="w-4 h-4 text-[#1c603a] shrink-0 ml-1" />
-                        ) : (
-                          <Square className="w-4 h-4 text-stone-400 shrink-0 ml-1" />
-                        )}
-                      </button>
-
-                      {subj.isCustom && (
-                        <button
-                          type="button"
-                          onClick={() => deleteCustomSubject(subj.key)}
-                          className="text-stone-300 hover:text-rose-600 p-0.5 rounded transition-colors cursor-pointer"
-                          title="このカスタム教科を削除"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-
-                    {isChecked ? (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[10px] font-bold text-stone-400 px-0.5">
-                          <span>得点</span>
-                          <span>満点</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            min={0}
-                            max={maxVal}
-                            value={scoreInputs[subj.key] ?? String(scoreVal)}
-                            onChange={(e) => handleScoreInputChange(subj.key, e.target.value, subj.label)}
-                            onBlur={() => handleScoreBlur(subj.key)}
-                            aria-label={`${subj.label}の得点`}
-                            className="flex-1 min-w-0 text-center text-xs sm:text-sm font-black border border-stone-300 rounded-xl px-1 py-1.5 bg-stone-50 focus:bg-white focus:outline-none focus:border-[#1c603a] tabular-nums"
-                            required
-                          />
-                          <span className="text-xs font-black text-stone-400 shrink-0">/</span>
-                          <input
-                            type="number"
-                            min={1}
-                            value={maxScoreInputs[subj.key] ?? String(maxVal)}
-                            onChange={(e) => handleMaxScoreInputChange(subj.key, e.target.value, subj.label)}
-                            onBlur={() => handleMaxScoreBlur(subj.key)}
-                            aria-label={`${subj.label}の満点`}
-                            className={`flex-1 min-w-0 text-center text-xs sm:text-sm font-black border rounded-xl px-1 py-1.5 focus:bg-white focus:outline-none tabular-nums ${
-                              isMaxInvalid
-                                ? 'border-rose-400 bg-rose-50 text-rose-700 focus:border-rose-500'
-                                : 'border-stone-200 bg-[#fdfbf7] text-slate-700 focus:border-[#1c603a]'
-                            }`}
-                            required
-                          />
-                          <span className="text-[10px] font-black text-stone-400 shrink-0">点</span>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="text-center text-[10px] font-bold text-stone-400 py-2 bg-stone-100 rounded-xl border border-dashed border-stone-200">
-                        対象外
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
           </div>
 
           {/* Action Footer */}
-          <div className="pt-4 flex items-center justify-end gap-3 border-t border-stone-100">
+          <div className="pt-4 flex items-center justify-end gap-3 border-t border-stone-200/80">
             <button
               type="button"
               onClick={onClose}
@@ -659,16 +476,16 @@ export const ScoreInputModal: React.FC<Props> = ({ isOpen, onClose }) => {
             </button>
             <button
               type="submit"
-              disabled={savedSuccess || activeCount === 0 || hasInvalidMax || !testTitle}
-              className="px-6 py-2.5 text-xs font-black text-white bg-[#1c603a] hover:bg-[#154a2c] rounded-2xl shadow-xs transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              disabled={savedSuccess || targetCount === 0 || !testTitle}
+              className="px-6 py-2.5 text-xs sm:text-sm font-black text-white bg-[#1c603a] hover:bg-[#154a2c] rounded-2xl shadow-xs transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {savedSuccess ? (
                 <>
                   <Check className="w-4 h-4 text-emerald-300" />
-                  保存完了！
+                  <span>保存完了！</span>
                 </>
               ) : (
-                '成績を保存する'
+                <span>成績を保存する</span>
               )}
             </button>
           </div>

@@ -41,7 +41,16 @@ import {
   calculateTopScoreSummary,
 } from '../utils/privacyRankings';
 import { getPersistentItem, setPersistentItem } from '../utils/dbStorage';
-import { SubjectOption, DEFAULT_SUBJECTS, createSubjectOption, getSubjectLabel } from '../constants/subjects';
+import {
+  SubjectOption,
+  DEFAULT_SUBJECTS,
+  createSubjectOption,
+  getSubjectLabel,
+  normalizeSubjectMaxScores,
+  normalizeEnabledSubjects,
+  getOfficialSubjectMaxScore,
+  applyOfficialMaxScoresToRecord,
+} from '../constants/subjects';
 import {
   getAppBasePath,
   getTabFromLocation,
@@ -54,22 +63,15 @@ import { FIRESTORE_CHUNK_SIZE } from '../utils/fileProcessing';
 import {
   saveMaterialToCloud,
   deleteMaterialFromCloud,
-  fetchMaterialsFromCloud,
-  subscribeToMaterials,
   saveStudentToCloud,
   fetchStudentsFromCloud,
-  subscribeToStudents,
   saveStudentPredictionToCloud,
   deleteStudentPredictionFromCloud,
-  fetchStudentPredictionsFromCloud,
-  subscribeToStudentPredictions,
   saveQuizToCloud,
   deleteQuizFromCloud,
   fetchQuizzesFromCloud,
-  subscribeToQuizzes,
   saveQuizSubmissionToCloud,
   fetchQuizSubmissionsFromCloud,
-  subscribeToQuizSubmissions,
   savePeriodicTestToCloud,
   setPeriodicTestPublishedInCloud,
   renamePeriodicTestInCloud,
@@ -77,7 +79,6 @@ import {
   fetchPeriodicTestsFromCloud,
   subscribeToPeriodicTests,
   fetchDeletedTestTitlesFromCloud,
-  subscribeToDeletedTestTitles,
   clearDeletedTestTombstone,
   cascadeDeleteTestFromCloud,
   savePostToCloud,
@@ -86,13 +87,14 @@ import {
   subscribeToPosts,
   saveTestRecordToCloud,
   syncTestRecordToAnonymousLeaderboards,
-  fetchMyTestRecordsFromCloud,
   subscribeToMyTestRecords,
   fetchLeaderboardTestTitles,
-  subscribeToPublicTopLeaderboard,
-  subscribeToPublicTopGrowthLeaderboard,
+  fetchPublicTopLeaderboard,
+  fetchPublicTopGrowthLeaderboard,
   fetchMyServerRankStanding,
   isOctoberPost,
+  isFirestoreQuotaExceeded,
+  resetFirestoreQuotaFlag,
 } from '../utils/firebase';
 
 import { AppTab } from '../types';
@@ -136,8 +138,20 @@ interface AppContextType {
     scores: SubjectScores,
     maxScores?: SubjectScores
   ) => void;
-  addPeriodicTest: (title: string, date: string) => Promise<void>;
-  updatePeriodicTest: (testId: string, oldTitle: string, newTitle: string, newDate: string) => Promise<void>;
+  addPeriodicTest: (
+    title: string,
+    date: string,
+    subjectMaxScores?: Record<string, number>,
+    enabledSubjects?: string[]
+  ) => Promise<void>;
+  updatePeriodicTest: (
+    testId: string,
+    oldTitle: string,
+    newTitle: string,
+    newDate: string,
+    subjectMaxScores?: Record<string, number>,
+    enabledSubjects?: string[]
+  ) => Promise<void>;
   togglePeriodicTestPublish: (testId: string, title: string, isPublished: boolean, date?: string) => Promise<void>;
   deletePeriodicTest: (testId: string, testTitle?: string) => Promise<void>;
 
@@ -319,9 +333,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // Hydration status guard: prevents React initial empty state from wiping persisted data
   const isHydratedRef = useRef<boolean>(false);
   const hasSyncedCloudQuizzesRef = useRef<boolean>(false);
+  const syncedLeaderboardSigRef = useRef<Map<string, string>>(new Map());
   const [isStorageHydrated, setIsStorageHydrated] = useState<boolean>(false);
 
-  // Async Storage Hydration on Mount: Loads both from IndexedDB & Server Storage, merging safely
+  // Async Storage Hydration on Mount: Loads from IndexedDB & Server Storage first,
+  // and fetches student login profiles once (without double-reading subscribed collections).
   useEffect(() => {
     let isMounted = true;
     const hydrateStorage = async () => {
@@ -330,7 +346,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const savedNum = await getPersistentItem<number>(STORAGE_KEYS.CURRENT_STUDENT_NUM, 1);
         const savedPasses = await getPersistentItem<Record<number, string>>(STORAGE_KEYS.PASSWORDS, {});
         const savedLoggedIn = await getPersistentItem<boolean>('classhub_is_logged_in', false);
-        // Clear any legacy persisted admin tokens so admin Bearer tokens stay strictly in memory
         setPersistentItem('classhub_admin_token', null);
         setPersistentItem('classhub_admin_session', null);
 
@@ -344,8 +359,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const localDeletedTitles = await getPersistentItem<string[]>(STORAGE_KEYS.DELETED_TEST_TITLES, []);
         const localQuizzes = await getPersistentItem<WeeklyQuiz[]>(STORAGE_KEYS.QUIZZES, INITIAL_QUIZZES);
         const localCustomSubjects = await getPersistentItem<SubjectOption[]>(STORAGE_KEYS.CUSTOM_SUBJECTS, []);
+        const localPeriodicTests = await getPersistentItem<PeriodicTestSchedule[]>(STORAGE_KEYS.PERIODIC_TESTS, []);
+        const localPredictions = await getPersistentItem<StudentPrediction[]>('classhub_student_predictions', []);
 
-        // B. Fetch server persistent storage & Cloud Firestore students and materials
+        // B. Fetch Express server persistent storage
         let serverData: any = null;
         if (!isStaticDeployment()) {
           try {
@@ -358,6 +375,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
         }
 
+        // Fetch student login profiles once on boot (used by LoginView for password validation)
         let cloudStudents: Partial<Student>[] = [];
         try {
           cloudStudents = await fetchStudentsFromCloud();
@@ -365,7 +383,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           console.warn('Firebase cloud students fetch notice:', e);
         }
 
-        // Merge cloudStudents into INITIAL_STUDENTS & savedStudents & savedPasses
         const mergedPasses: Record<number, string> = { ...savedPasses };
         const mergedStudents = INITIAL_STUDENTS.map((s) => {
           const localObj = (savedStudents || []).find((ls) => ls.attendanceNumber === s.attendanceNumber);
@@ -401,32 +418,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           };
         });
 
-        let cloudMaterials: StudyMaterial[] = [];
-        try {
-          cloudMaterials = await fetchMaterialsFromCloud();
-          setCloudSyncStatus('connected');
-          setCloudSyncError(null);
-        } catch (e: any) {
-          console.warn('Firebase cloud materials fetch notice:', e);
-          setCloudSyncStatus('error');
-          setCloudSyncError(e?.message || 'Firestore接続エラー');
-        }
+        const mergedPredictions = [...(localPredictions || [])].sort((a, b) =>
+          (b.createdAt || '').localeCompare(a.createdAt || '')
+        );
 
-        let cloudPredictions: StudentPrediction[] = [];
-        try {
-          cloudPredictions = await fetchStudentPredictionsFromCloud();
-        } catch (e) {
-          console.warn('Firebase cloud predictions fetch notice:', e);
-        }
-
-        const localPredictions = await getPersistentItem<StudentPrediction[]>('classhub_student_predictions', []);
-        const predictionsMap = new Map<string, StudentPrediction>();
-        (localPredictions || []).forEach((p) => { if (p?.id) predictionsMap.set(p.id, p); });
-        (cloudPredictions || []).forEach((p) => { if (p?.id) predictionsMap.set(p.id, p); });
-        const mergedPredictions = Array.from(predictionsMap.values());
-        mergedPredictions.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-        // C. Safe Union Merge (Union by ID, filtering out legacy sample items)
         const isLegacySample = (id?: string) =>
           !id || id === 'mat-math-1' || id === 'mat-eng-1' || id === 'mat-chem-1' || id === 'test-doc';
 
@@ -437,64 +432,27 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         (localMaterials || []).forEach((m) => {
           if (m?.id && !isLegacySample(m.id)) materialsMap.set(m.id, m);
         });
-        (cloudMaterials || []).forEach((m) => {
-          if (m?.id && !isLegacySample(m.id)) materialsMap.set(m.id, m);
-        });
         const mergedMaterials = Array.from(materialsMap.values());
-
-        // Sync any real user materials to cloud if they were added offline
-        if (cloudMaterials.length === 0 && mergedMaterials.length > 0) {
-          mergedMaterials.forEach((m) => {
-            if (!isLegacySample(m.id)) {
-              saveMaterialToCloud(m).catch(() => {});
-            }
-          });
-        }
-
-        let cloudQuizzes: WeeklyQuiz[] = [];
-        try {
-          cloudQuizzes = await fetchQuizzesFromCloud();
-        } catch (e) {
-          console.warn('Firebase cloud quizzes fetch notice:', e);
-        }
 
         const migrateQuizTitle = (q: WeeklyQuiz): WeeklyQuiz =>
           q.id === 'quiz-eng-w4' && q.title === '第4週 英単語ターゲット 500演習'
             ? { ...q, title: 'LEAP テスト' }
             : q;
 
-        let mergedQuizzes: WeeklyQuiz[] = [];
-        if (cloudQuizzes.length > 0) {
-          mergedQuizzes = cloudQuizzes.map((q) => {
-            const migrated = migrateQuizTitle(q);
-            if (migrated.title !== q.title) {
-              saveQuizToCloud(migrated).catch(() => {});
-            }
-            return migrated;
-          });
-          hasSyncedCloudQuizzesRef.current = true;
-        } else {
-          const quizzesMap = new Map<string, WeeklyQuiz>();
-          (serverData?.quizzes || []).forEach((q: WeeklyQuiz) => {
-            if (q?.id) quizzesMap.set(q.id, migrateQuizTitle(q));
-          });
-          (localQuizzes || []).forEach((q) => {
-            if (q?.id) quizzesMap.set(q.id, migrateQuizTitle(q));
-          });
-          const localOrServerQuizzes = Array.from(quizzesMap.values());
-          mergedQuizzes = localOrServerQuizzes.length > 0 ? localOrServerQuizzes : INITIAL_QUIZZES;
-          // Seed Firestore with quizzes so all devices share the same quizzes collection
-          Promise.all(mergedQuizzes.map((q) => saveQuizToCloud(q).catch(() => {}))).then(() => {
-            hasSyncedCloudQuizzesRef.current = true;
-          });
-        }
+        const quizzesMap = new Map<string, WeeklyQuiz>();
+        (serverData?.quizzes || []).forEach((q: WeeklyQuiz) => {
+          if (q?.id) quizzesMap.set(q.id, migrateQuizTitle(q));
+        });
+        (localQuizzes || []).forEach((q) => {
+          if (q?.id) quizzesMap.set(q.id, migrateQuizTitle(q));
+        });
+        const localOrServerQuizzes = Array.from(quizzesMap.values());
+        const mergedQuizzes = localOrServerQuizzes.length > 0 ? localOrServerQuizzes : INITIAL_QUIZZES;
 
-        const cloudDeletedTitles = await fetchDeletedTestTitlesFromCloud().catch(() => [] as string[]);
         const deletedSet = new Set<string>(
           [
             ...(localDeletedTitles || []),
             ...(Array.isArray(serverData?.deletedTestTitles) ? serverData.deletedTestTitles : []),
-            ...(cloudDeletedTitles || []),
           ]
             .map((t) => (typeof t === 'string' ? t.trim() : ''))
             .filter(Boolean)
@@ -502,81 +460,25 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const mergedDeletedTitles = Array.from(deletedSet);
         deletedTestTitlesRef.current = deletedSet;
 
-        let cloudRecords: TestRecord[] = [];
-        try {
-          cloudRecords = await fetchMyTestRecordsFromCloud(savedNum);
-        } catch (e) {
-          console.warn('Firebase cloud own testRecords fetch notice:', e);
-        }
-
         const recordsMap = new Map<string, TestRecord>();
-        [...(serverData?.testRecords || []), ...(localRecords || []), ...(cloudRecords || [])].forEach(
-          (r: TestRecord) => {
-            if (!r?.id || !r?.testTitle || r?.studentNumber !== savedNum) return;
-            if (deletedSet.has(r.testTitle.trim())) return;
-            const dedupKey = `${r.testTitle}__${r.studentNumber}`;
-            recordsMap.set(dedupKey, mergeTestRecord(recordsMap.get(dedupKey), r));
-          }
-        );
+        [...(serverData?.testRecords || []), ...(localRecords || [])].forEach((r: TestRecord) => {
+          if (!r?.id || !r?.testTitle || r?.studentNumber !== savedNum) return;
+          if (deletedSet.has(r.testTitle.trim())) return;
+          const dedupKey = `${r.testTitle}__${r.studentNumber}`;
+          recordsMap.set(dedupKey, mergeTestRecord(recordsMap.get(dedupKey), r));
+        });
         const mergedRecords = Array.from(recordsMap.values());
 
-        fetchLeaderboardTestTitles()
-          .then((titles) => {
-            if (isMounted && titles.length > 0) {
-              const filtered = titles.filter((t) => !deletedTestTitlesRef.current.has(t));
-              if (filtered.length > 0) {
-                setLeaderboardTestTitles((prev) => Array.from(new Set([...prev, ...filtered])));
-              }
-            }
-          })
-          .catch(() => {});
-
-        let cloudPosts: ForumPost[] = [];
-        try {
-          cloudPosts = await fetchPostsFromCloud();
-        } catch (e) {
-          console.warn('Firebase cloud posts fetch notice:', e);
-        }
-
-        const cloudPostsMap = new Map<string, ForumPost>();
-        (cloudPosts || []).forEach((p) => {
-          if (p?.id) cloudPostsMap.set(p.id, p);
-        });
-
         const postsMap = new Map<string, ForumPost>();
-        [...(serverData?.posts || []), ...(localPosts || []), ...(cloudPosts || [])].forEach(
-          (p: ForumPost) => {
-            if (!p?.id || isOctoberPost(p)) return;
-            postsMap.set(p.id, mergeForumPost(postsMap.get(p.id), p));
-          }
-        );
+        [...(serverData?.posts || []), ...(localPosts || [])].forEach((p: ForumPost) => {
+          if (!p?.id || isOctoberPost(p)) return;
+          postsMap.set(p.id, mergeForumPost(postsMap.get(p.id), p));
+        });
         const mergedPosts = Array.from(postsMap.values())
           .filter((p) => !isOctoberPost(p))
           .sort(
             (a, b) => (b.createdAtMs || Date.parse(b.createdAt) || 0) - (a.createdAtMs || Date.parse(a.createdAt) || 0)
           );
-
-        // Backfill any real newer comments/reactions to Firestore (excluding deleted October posts)
-        mergedPosts.forEach((p) => {
-          if (isOctoberPost(p)) return;
-          const cloudCopy = cloudPostsMap.get(p.id);
-          const needsCloudSync =
-            !cloudCopy ||
-            (p.comments?.length || 0) > (cloudCopy.comments?.length || 0) ||
-            (p.reactions?.like || 0) > (cloudCopy.reactions?.like || 0) ||
-            (p.reactions?.heart || 0) > (cloudCopy.reactions?.heart || 0) ||
-            (p.reactions?.lightbulb || 0) > (cloudCopy.reactions?.lightbulb || 0);
-          if (needsCloudSync) {
-            savePostToCloud(p).catch(() => {});
-          }
-        });
-
-        let cloudSubs: QuizResult[] = [];
-        try {
-          cloudSubs = await fetchQuizSubmissionsFromCloud();
-        } catch (e) {
-          console.warn('Firebase cloud quizSubmissions fetch notice:', e);
-        }
 
         const mergeQuizSubmission = (prevItem: QuizResult | undefined, nextItem: QuizResult): QuizResult => {
           if (!prevItem) return nextItem;
@@ -596,24 +498,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
 
         const subsMap = new Map<string, QuizResult>();
-        [...(serverData?.quizSubmissions || []), ...(localSubs || []), ...(cloudSubs || [])].forEach((s: QuizResult) => {
+        [...(serverData?.quizSubmissions || []), ...(localSubs || [])].forEach((s: QuizResult) => {
           if (!s?.quizId || !s?.studentNumber) return;
           const key = `${s.quizId}_student_${s.studentNumber}`;
           subsMap.set(key, mergeQuizSubmission(subsMap.get(key), s));
         });
         const mergedSubs = Array.from(subsMap.values());
 
-        let cloudPeriodicTests: PeriodicTestSchedule[] = [];
-        try {
-          cloudPeriodicTests = await fetchPeriodicTestsFromCloud();
-        } catch (e) {
-          console.warn('Firebase cloud periodicTests fetch notice:', e);
-        }
-        const localPeriodicTests = await getPersistentItem<PeriodicTestSchedule[]>(STORAGE_KEYS.PERIODIC_TESTS, []);
         const periodicMap = new Map<string, PeriodicTestSchedule>();
-        [...(serverData?.periodicTests || []), ...(localPeriodicTests || []), ...(cloudPeriodicTests || [])].forEach((p: PeriodicTestSchedule) => {
+        [...(localPeriodicTests || []), ...(serverData?.periodicTests || [])].forEach((p: PeriodicTestSchedule) => {
           if (p?.id && p?.title && !deletedSet.has(p.title.trim())) {
-            periodicMap.set(p.id, p);
+            periodicMap.set(p.id, {
+              ...p,
+              subjectMaxScores: normalizeSubjectMaxScores(p.subjectMaxScores),
+              enabledSubjects: normalizeEnabledSubjects(p.enabledSubjects),
+            });
           }
         });
         const mergedPeriodicTests = Array.from(periodicMap.values()).sort((a, b) =>
@@ -649,11 +548,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           setQuizzes(mergedQuizzes.length > 0 ? mergedQuizzes : INITIAL_QUIZZES);
           setCustomSubjects(mergedSubjects);
 
+          if (isFirestoreQuotaExceeded()) {
+            setCloudSyncStatus('error');
+            setCloudSyncError('Firestoreの日次無料枠に達したため、ローカル・サーバー保存で継続動作中です');
+          } else {
+            setCloudSyncStatus('connected');
+            setCloudSyncError(null);
+          }
+
           // Mark hydration complete! Now effects can safely write updates
           isHydratedRef.current = true;
           setIsStorageHydrated(true);
 
-          // Sync any new client items to server if running on full-stack server
           if (!isStaticDeployment()) {
             fetch('/api/data/sync', {
               method: 'POST',
@@ -673,7 +579,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
         }
       } catch (err) {
-        console.error('Error hydrating storage:', err);
+        console.warn('Error hydrating storage:', err);
         isHydratedRef.current = true;
         setIsStorageHydrated(true);
       }
@@ -682,139 +588,107 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => { isMounted = false; };
   }, []);
 
-  // Real-time Firestore subscription for student account profiles (nicknames & passwords)
+  // One-time cloud fetches for quizzes, quizSubmissions, deletedTestTitles, and leaderboard test titles (ONLY after login)
   useEffect(() => {
-    const unsubscribe = subscribeToStudents((cloudList) => {
-      if (!cloudList || cloudList.length === 0) return;
+    if (!isStorageHydrated || !isLoggedIn || isFirestoreQuotaExceeded()) return;
+    let cancelled = false;
 
-      setStudents((prev) =>
-        prev.map((s) => {
-          const cloudObj = cloudList.find((c) => c.attendanceNumber === s.attendanceNumber);
-          if (!cloudObj) return s;
-          return {
-            ...s,
-            nickname: cloudObj.nickname || s.nickname,
-            password: cloudObj.password || s.password || '0000',
-            hasCustomPassword:
-              cloudObj.hasCustomPassword ?? (cloudObj.password ? true : s.hasCustomPassword),
-            avatarColor: cloudObj.avatarColor || s.avatarColor,
-            role: cloudObj.role || s.role,
-          };
-        })
-      );
+    const loadAuthenticatedMetadata = async () => {
+      const [cloudQuizzes, cloudSubs, cloudDeletedTitles, lbTitles] = await Promise.all([
+        fetchQuizzesFromCloud().catch(() => [] as WeeklyQuiz[]),
+        fetchQuizSubmissionsFromCloud().catch(() => [] as QuizResult[]),
+        fetchDeletedTestTitlesFromCloud().catch(() => [] as string[]),
+        fetchLeaderboardTestTitles().catch(() => [] as string[]),
+      ]);
 
-      setPasswords((prev) => {
-        const next = { ...prev };
-        cloudList.forEach((c) => {
-          if (c.attendanceNumber && c.password) {
-            next[c.attendanceNumber] = c.password;
-          }
-        });
-        return next;
-      });
-    });
+      if (cancelled) return;
 
-    return () => unsubscribe();
-  }, []);
-
-  // Real-time Firestore subscription: when ANY PC uploads or deletes a material, all PCs update instantly
-  useEffect(() => {
-    const isLegacySample = (id?: string) =>
-      !id || id === 'mat-math-1' || id === 'mat-eng-1' || id === 'mat-chem-1' || id === 'test-doc';
-
-    const unsubscribe = subscribeToMaterials(
-      (cloudList) => {
-        const cleanList = (cloudList || []).filter((m) => m && m.id && !isLegacySample(m.id));
-        setMaterials(cleanList);
-        setCloudSyncStatus('connected');
-        setCloudSyncError(null);
-        if (isHydratedRef.current) {
-          setPersistentItem(STORAGE_KEYS.MATERIALS, cleanList);
-        }
-      },
-      (err) => {
-        setCloudSyncStatus('error');
-        setCloudSyncError(err.message || 'Firestoreリアルタイム購読エラー');
-      }
-    );
-
-    return () => unsubscribe();
-  }, []);
-
-  // Real-time Firestore subscription for student test predictions
-  useEffect(() => {
-    const unsubscribe = subscribeToStudentPredictions(
-      (cloudList) => {
-        setStudentPredictions(cloudList || []);
-        if (isHydratedRef.current) {
-          setPersistentItem('classhub_student_predictions', cloudList || []);
-        }
-      },
-      (err) => {
-        console.warn('Student predictions subscription error:', err);
-      }
-    );
-
-    return () => unsubscribe();
-  }, []);
-
-  // Real-time Firestore subscription for WeeklyQuizzes across all devices
-  useEffect(() => {
-    const unsubscribe = subscribeToQuizzes(
-      (cloudList) => {
-        if (cloudList.length > 0 || hasSyncedCloudQuizzesRef.current) {
-          hasSyncedCloudQuizzesRef.current = true;
-          setQuizzes(cloudList);
+      if (cloudDeletedTitles.length > 0) {
+        const normalized = Array.from(new Set(cloudDeletedTitles.map((t) => t.trim()).filter(Boolean)));
+        setDeletedTestTitles((prev) => {
+          const merged = Array.from(new Set([...prev, ...normalized]));
+          deletedTestTitlesRef.current = new Set(merged);
           if (isHydratedRef.current) {
-            setPersistentItem(STORAGE_KEYS.QUIZZES, cloudList);
+            setPersistentItem(STORAGE_KEYS.DELETED_TEST_TITLES, merged);
           }
-        }
-      },
-      (err) => {
-        console.warn('Quizzes subscription error:', err);
-      }
-    );
-
-    return () => unsubscribe();
-  }, []);
-
-  // Real-time Firestore subscription for Quiz Submissions across all devices
-  useEffect(() => {
-    const unsubscribe = subscribeToQuizSubmissions((cloudList) => {
-      if (!cloudList) return;
-      setQuizSubmissions((prev) => {
-        const map = new Map<string, QuizResult>();
-        [...prev, ...cloudList].forEach((s) => {
-          if (!s?.quizId || !s?.studentNumber) return;
-          const key = `${s.quizId}_student_${s.studentNumber}`;
-          const existing = map.get(key);
-          if (!existing) {
-            map.set(key, s);
-          } else {
-            const prevAttempts = existing.attemptCount ?? 1;
-            const nextAttempts = s.attemptCount ?? 1;
-            const useNext =
-              nextAttempts > prevAttempts ||
-              (nextAttempts === prevAttempts && (s.completedAt || '') >= (existing.completedAt || ''));
-            const chosen = useNext ? s : existing;
-            map.set(key, {
-              ...chosen,
-              bestScore: Math.max(existing.bestScore ?? existing.score, s.bestScore ?? s.score),
-              attemptCount: Math.max(prevAttempts, nextAttempts),
-            });
-          }
+          return merged;
         });
-        const merged = Array.from(map.values());
-        if (isHydratedRef.current) {
-          setPersistentItem(STORAGE_KEYS.QUIZ_SUBMISSIONS, merged);
-        }
-        return merged;
-      });
-    });
-    return () => unsubscribe();
-  }, []);
+        const delSet = new Set(normalized);
+        setPeriodicTests((prev) => prev.filter((p) => !delSet.has(p.title.trim())));
+        setTestRecords((prev) => prev.filter((r) => !delSet.has(r.testTitle.trim())));
+      }
 
-  // Keep deletedTestTitlesRef synchronized and subscribe to cloud tombstones
+      if (cloudQuizzes.length > 0) {
+        const migrated = cloudQuizzes.map((q) => {
+          const next =
+            q.id === 'quiz-eng-w4' && q.title === '第4週 英単語ターゲット 500演習'
+              ? { ...q, title: 'LEAP テスト' }
+              : q;
+          if (next.title !== q.title && !isFirestoreQuotaExceeded()) {
+            saveQuizToCloud(next).catch(() => {});
+          }
+          return next;
+        });
+        hasSyncedCloudQuizzesRef.current = true;
+        setQuizzes(migrated);
+        if (isHydratedRef.current) {
+          setPersistentItem(STORAGE_KEYS.QUIZZES, migrated);
+        }
+      } else if (!hasSyncedCloudQuizzesRef.current && !isFirestoreQuotaExceeded()) {
+        hasSyncedCloudQuizzesRef.current = true;
+      }
+
+      if (cloudSubs.length > 0) {
+        setQuizSubmissions((prev) => {
+          const map = new Map<string, QuizResult>();
+          [...prev, ...cloudSubs].forEach((s) => {
+            if (!s?.quizId || !s?.studentNumber) return;
+            const key = `${s.quizId}_student_${s.studentNumber}`;
+            const existing = map.get(key);
+            if (!existing) {
+              map.set(key, s);
+            } else {
+              const prevAttempts = existing.attemptCount ?? 1;
+              const nextAttempts = s.attemptCount ?? 1;
+              const useNext =
+                nextAttempts > prevAttempts ||
+                (nextAttempts === prevAttempts && (s.completedAt || '') >= (existing.completedAt || ''));
+              const chosen = useNext ? s : existing;
+              map.set(key, {
+                ...chosen,
+                bestScore: Math.max(existing.bestScore ?? existing.score, s.bestScore ?? s.score),
+                attemptCount: Math.max(prevAttempts, nextAttempts),
+              });
+            }
+          });
+          const merged = Array.from(map.values());
+          if (isHydratedRef.current) {
+            setPersistentItem(STORAGE_KEYS.QUIZ_SUBMISSIONS, merged);
+          }
+          return merged;
+        });
+      }
+
+      if (lbTitles.length > 0) {
+        const filtered = lbTitles.filter((t) => !deletedTestTitlesRef.current.has(t));
+        if (filtered.length > 0) {
+          setLeaderboardTestTitles((prev) => Array.from(new Set([...prev, ...filtered])));
+        }
+      }
+
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError('Firestoreの日次無料枠に達したため、ローカル・サーバー保存で継続動作中です');
+      }
+    };
+
+    loadAuthenticatedMetadata();
+    return () => {
+      cancelled = true;
+    };
+  }, [isStorageHydrated, isLoggedIn]);
+
+  // Keep deletedTestTitlesRef synchronized
   useEffect(() => {
     deletedTestTitlesRef.current = new Set(deletedTestTitles);
     if (isHydratedRef.current) {
@@ -822,43 +696,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [deletedTestTitles]);
 
+  // Real-time Firestore subscription for Periodic Test Schedules (active only when logged in)
   useEffect(() => {
-    const unsubscribe = subscribeToDeletedTestTitles((cloudDeletedList) => {
-      if (!cloudDeletedList) return;
-      const normalized = Array.from(
-        new Set(cloudDeletedList.map((t) => t.trim()).filter(Boolean))
-      );
-      setDeletedTestTitles((prev) => {
-        const merged = Array.from(new Set([...prev, ...normalized]));
-        deletedTestTitlesRef.current = new Set(merged);
-        if (isHydratedRef.current) {
-          setPersistentItem(STORAGE_KEYS.DELETED_TEST_TITLES, merged);
-        }
-        return merged;
-      });
-      if (normalized.length > 0) {
-        const delSet = new Set(normalized);
-        setPeriodicTests((prev) => {
-          const filtered = prev.filter((p) => !delSet.has(p.title.trim()));
-          if (filtered.length !== prev.length && isHydratedRef.current) {
-            setPersistentItem(STORAGE_KEYS.PERIODIC_TESTS, filtered);
-          }
-          return filtered;
-        });
-        setTestRecords((prev) => prev.filter((r) => !delSet.has(r.testTitle.trim())));
-        setLeaderboardTestTitles((prev) => prev.filter((t) => !delSet.has(t.trim())));
-      }
-    });
-    return () => unsubscribe();
-  }, []);
-
-  // Real-time Firestore subscription for Periodic Test Schedules
-  useEffect(() => {
+    if (!isStorageHydrated || !isLoggedIn) return;
     const unsubscribe = subscribeToPeriodicTests((cloudList) => {
       if (!cloudList) return;
-      const filteredCloud = cloudList.filter(
-        (p) => p?.title && !deletedTestTitlesRef.current.has(p.title.trim())
-      );
+      const filteredCloud = cloudList
+        .filter((p) => p?.title && !deletedTestTitlesRef.current.has(p.title.trim()))
+        .map((p) => ({
+          ...p,
+          subjectMaxScores: normalizeSubjectMaxScores(p.subjectMaxScores),
+          enabledSubjects: normalizeEnabledSubjects(p.enabledSubjects),
+        }));
       setPeriodicTests((prev) => {
         if (filteredCloud.length === 0 && prev.length === 0) return prev;
         if (isHydratedRef.current) {
@@ -868,17 +717,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
     });
     return () => unsubscribe();
-  }, []);
+  }, [isStorageHydrated, isLoggedIn]);
 
   // Real-time Firestore subscription ONLY for the logged-in user's own Test Records
   useEffect(() => {
-    if (!currentStudentNum) return;
+    if (!isStorageHydrated || !isLoggedIn || !currentStudentNum) return;
     let cancelled = false;
 
     // Purge any stale records belonging to other accounts when switching accounts
     setTestRecords((prev) => prev.filter((r) => r.studentNumber === currentStudentNum));
 
-    // Fetch own records for current account from server + cloud
+    // Fetch own records for current account from Express server
     if (!isStaticDeployment()) {
       fetch(`/api/data?studentNumber=${encodeURIComponent(String(currentStudentNum))}`)
         .then((res) => (res.ok ? res.json() : null))
@@ -926,7 +775,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       cancelled = true;
       unsubscribe();
     };
-  }, [currentStudentNum]);
+  }, [isStorageHydrated, isLoggedIn, currentStudentNum]);
 
   const isActiveTestPublished = useMemo(() => {
     if (!activeTestTitle) return false;
@@ -934,39 +783,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return Boolean(matched?.isPublished);
   }, [periodicTests, activeTestTitle]);
 
-  // Real-time Firestore subscriptions strictly limited to TOP-N anonymous leaderboards (ONLY when published)
+  // Real-time Firestore subscription for Forum Posts (active only when logged in)
   useEffect(() => {
-    setCloudTopRankings([]);
-    setCloudTopGrowthRankings([]);
-    if (!activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle) || !isActiveTestPublished) {
-      return;
-    }
-
-    const unsubRank = subscribeToPublicTopLeaderboard(
-      activeTestTitle,
-      PUBLIC_TOP_LIMIT,
-      (topList) => {
-        setCloudTopRankings(limitTopRankings(topList, PUBLIC_TOP_LIMIT));
-      }
-    );
-    const unsubGrowth = subscribeToPublicTopGrowthLeaderboard(
-      activeTestTitle,
-      PUBLIC_TOP_LIMIT,
-      (topGrowthList) => {
-        setCloudTopGrowthRankings(limitTopGrowthRankings(topGrowthList, PUBLIC_TOP_LIMIT));
-      }
-    );
-
-    return () => {
-      unsubRank();
-      unsubGrowth();
-    };
-  }, [activeTestTitle, isActiveTestPublished]);
-
-  // Real-time Firestore subscription for Forum Posts
-  useEffect(() => {
+    if (!isStorageHydrated || !isLoggedIn) return;
     const unsubscribe = subscribeToPosts(
       (cloudList) => {
+        setCloudSyncStatus('connected');
+        setCloudSyncError(null);
         setPosts((prev) => {
           const filteredCloud = (cloudList || []).filter((p) => p && !isOctoberPost(p));
           const cloudIdSet = new Set(filteredCloud.map((c) => c.id));
@@ -992,11 +815,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
       },
       (err) => {
-        console.warn('Forum posts subscription warning:', err);
+        if (isFirestoreQuotaExceeded()) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(err.message);
+        }
       }
     );
     return () => unsubscribe();
-  }, []);
+  }, [isStorageHydrated, isLoggedIn]);
 
   // Persistent State Effects (GUARDED: never overwrite storage before hydration completes!)
   useEffect(() => {
@@ -1344,7 +1170,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         role: currentStudent?.role,
       });
     } catch (e) {
-      console.error('Failed to sync nickname to Firestore:', e);
+      console.warn('Failed to sync nickname to Firestore:', e);
     }
   };
 
@@ -1381,7 +1207,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         role: currentStudent?.role,
       });
     } catch (e) {
-      console.error('Failed to sync password to Firestore:', e);
+      console.warn('Failed to sync password to Firestore:', e);
     }
   };
 
@@ -1413,12 +1239,31 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return [...DEFAULT_SUBJECTS, ...customSubjects];
   }, [customSubjects]);
 
+  const periodicScheduleByTitle = useMemo(() => {
+    const map = new Map<string, PeriodicTestSchedule>();
+    periodicTests.forEach((p) => {
+      if (p?.title) {
+        map.set(p.title.trim(), p);
+      }
+    });
+    return map;
+  }, [periodicTests]);
+
   // Score Management
   const myAllRecords = useMemo(() => {
-    return testRecords.filter(
-      (r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim())
-    );
-  }, [testRecords, currentStudentNum, deletedTestTitles]);
+    return testRecords
+      .filter(
+        (r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim())
+      )
+      .map((r) => {
+        const schedule = periodicScheduleByTitle.get(r.testTitle.trim());
+        if (!schedule) return r;
+        return applyOfficialMaxScoresToRecord(r, schedule.subjectMaxScores, {
+          clampScoresToMax: false,
+          customSubjects,
+        });
+      });
+  }, [testRecords, currentStudentNum, deletedTestTitles, periodicScheduleByTitle, customSubjects]);
 
   const myActiveTestRecord = useMemo(() => {
     return myAllRecords.find((r) => r.testTitle === activeTestTitle);
@@ -1429,21 +1274,30 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return calculateLowestAverageRateDelta(myActiveTestRecord, myAllRecords);
   }, [myActiveTestRecord, myAllRecords]);
 
-  // Mirror only the logged-in user's own test records to anonymous leaderboards
+  // Mirror only the logged-in user's own test records to anonymous leaderboards when values actually change
   useEffect(() => {
-    if (!isHydratedRef.current || !currentStudentNum) return;
-    const ownRecords = testRecords
-      .filter((r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim()))
-      .sort((a, b) => (a.testDate || '').localeCompare(b.testDate || ''));
+    if (!isHydratedRef.current || !isLoggedIn || !currentStudentNum || isFirestoreQuotaExceeded()) return;
+    const ownRecords = [...myAllRecords].sort((a, b) =>
+      (a.testDate || '').localeCompare(b.testDate || '')
+    );
     ownRecords.forEach((rec) => {
       const { rateDelta } = calculateLowestAverageRateDelta(rec, ownRecords);
+      const maxScore = getRecordMaxScore(rec);
+      const sigKey = `${currentStudentNum}::${rec.testTitle.trim()}`;
+      const sigVal = `${rec.totalScore}:${maxScore}:${rateDelta}`;
+      if (syncedLeaderboardSigRef.current.get(sigKey) === sigVal) {
+        return;
+      }
+      syncedLeaderboardSigRef.current.set(sigKey, sigVal);
       syncTestRecordToAnonymousLeaderboards(rec, { rateDelta }).catch(() => {});
     });
-  }, [testRecords, currentStudentNum]);
+  }, [myAllRecords, currentStudentNum, isLoggedIn]);
 
-  // Fetch server-side rank standing & participant count ONLY when activeTestTitle is published
+  // Fetch TOP-N public rankings, server-side rank standing & participant count ONLY when logged in and activeTestTitle is published
   useEffect(() => {
-    if (!activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle) || !isActiveTestPublished) {
+    if (!isLoggedIn || !activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle) || !isActiveTestPublished) {
+      setCloudTopRankings([]);
+      setCloudTopGrowthRankings([]);
       setServerStandingCounts({
         totalParticipants: 0,
         myRank: null,
@@ -1461,8 +1315,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const myRateDelta = myActiveGrowth ? myActiveGrowth.rateDelta : null;
 
     const loadStanding = async () => {
-      const [cloudStanding, serverRes] = await Promise.all([
+      const [cloudStanding, topRanks, topGrowth, serverRes] = await Promise.all([
         fetchMyServerRankStanding(activeTestTitle, myScoreRate, myRateDelta),
+        fetchPublicTopLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT),
+        fetchPublicTopGrowthLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT),
         !isStaticDeployment()
           ? fetch(
               `/api/data/rankings?testTitle=${encodeURIComponent(activeTestTitle)}&studentNumber=${encodeURIComponent(
@@ -1475,6 +1331,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ]);
 
       if (cancelled) return;
+
+      setCloudTopRankings(limitTopRankings(topRanks, PUBLIC_TOP_LIMIT));
+      setCloudTopGrowthRankings(limitTopGrowthRankings(topGrowth, PUBLIC_TOP_LIMIT));
 
       if (Array.isArray(serverRes?.testTitles) && serverRes.testTitles.length > 0) {
         const filteredTitles = serverRes.testTitles.filter(
@@ -1531,7 +1390,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => {
       cancelled = true;
     };
-  }, [activeTestTitle, isActiveTestPublished, currentStudentNum, myActiveTestRecord, myActiveGrowth, standingRefreshTick]);
+  }, [isLoggedIn, activeTestTitle, isActiveTestPublished, currentStudentNum, myActiveTestRecord, myActiveGrowth, standingRefreshTick]);
 
   const saveMyScore = (
     testTitle: string,
@@ -1541,19 +1400,34 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   ) => {
     if (!currentStudentNum) return;
 
+    const trimmedTitle = testTitle.trim();
+    const matchedSchedule = periodicScheduleByTitle.get(trimmedTitle);
+    const officialScheduleMaxScores = matchedSchedule?.subjectMaxScores;
+    const existingRecord = testRecords.find(
+      (r) => r.testTitle === testTitle && r.studentNumber === currentStudentNum
+    );
+
     const normalizedScores: SubjectScores = {};
     const normalizedMaxScores: SubjectScores = {};
     const subjectDetails: SubjectScoreDetail[] = [];
 
     Object.entries(scores).forEach(([key, rawVal]) => {
       if (rawVal === undefined || rawVal === null) return;
-      const maxVal = Math.max(1, Math.floor(Number(maxScores?.[key] ?? 100) || 100));
+      const label = getSubjectLabel(key, customSubjects);
+      const existingDetailMax = existingRecord?.subjectDetails?.find(
+        (d) => d.subjectKey === key || d.subject === label
+      )?.maxScore;
+      const fallbackMax =
+        maxScores?.[key] ?? existingRecord?.maxScores?.[key] ?? existingDetailMax;
+      const maxVal = officialScheduleMaxScores
+        ? getOfficialSubjectMaxScore(officialScheduleMaxScores, key, label, fallbackMax)
+        : Math.max(1, Math.floor(Number(fallbackMax) || 100));
       const clampedScore = Math.max(0, Math.min(maxVal, Math.floor(Number(rawVal) || 0)));
       normalizedScores[key] = clampedScore;
       normalizedMaxScores[key] = maxVal;
       subjectDetails.push({
         subjectKey: key,
-        subject: getSubjectLabel(key, customSubjects),
+        subject: label,
         score: clampedScore,
         maxScore: maxVal,
       });
@@ -1565,9 +1439,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const averageScore = calcSubjectAverage(total, subjectCount);
     const nowIso = new Date().toISOString();
 
-    const existingRecord = testRecords.find(
-      (r) => r.testTitle === testTitle && r.studentNumber === currentStudentNum
-    );
     const nextRecord: TestRecord = existingRecord
       ? {
           ...existingRecord,
@@ -1598,12 +1469,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const updatedStudentRecords = [
       nextRecord,
-      ...testRecords.filter(
-        (r) =>
-          r.studentNumber === currentStudentNum &&
-          r.testTitle !== testTitle &&
-          !deletedTestTitlesRef.current.has(r.testTitle.trim())
-      ),
+      ...myAllRecords.filter((r) => r.testTitle.trim() !== trimmedTitle),
     ];
     const { rateDelta } = calculateLowestAverageRateDelta(nextRecord, updatedStudentRecords);
 
@@ -2126,18 +1992,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
-  // Re-fetch all shared materials and forum posts from Firestore manually (for recovery if network drops)
+  // Re-fetch forum posts and periodic test schedules from Firestore manually (for recovery if network drops)
   const retryCloudSync = async () => {
+    resetFirestoreQuotaFlag();
     setCloudSyncStatus('syncing');
     setCloudSyncError(null);
     try {
-      const [cloudList, cloudPosts] = await Promise.all([
-        fetchMaterialsFromCloud(),
+      const [cloudPosts, cloudTests] = await Promise.all([
         fetchPostsFromCloud(),
+        fetchPeriodicTestsFromCloud(),
       ]);
-      setMaterials(cloudList);
-      if (isHydratedRef.current) {
-        setPersistentItem(STORAGE_KEYS.MATERIALS, cloudList);
+
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError('Firestoreの日次無料枠に達しています（太平洋時間0時にリセット）。現在はローカル・サーバー保存で動作中です。');
+        return;
+      }
+
+      if (cloudTests.length > 0) {
+        const filtered = cloudTests.filter((p) => p?.title && !deletedTestTitlesRef.current.has(p.title.trim()));
+        setPeriodicTests(filtered);
+        if (isHydratedRef.current) {
+          setPersistentItem(STORAGE_KEYS.PERIODIC_TESTS, filtered);
+        }
       }
 
       setPosts((prev) => {
@@ -2298,6 +2175,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         submittedCount: 0,
         createdAt: p.createdAt,
         hasSchedule: true,
+        subjectMaxScores: normalizeSubjectMaxScores(p.subjectMaxScores),
+        enabledSubjects: normalizeEnabledSubjects(p.enabledSubjects),
       });
     });
 
@@ -2311,6 +2190,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isPublished: false,
         submittedCount: 0,
         hasSchedule: false,
+        subjectMaxScores: normalizeSubjectMaxScores(undefined),
+        enabledSubjects: normalizeEnabledSubjects(undefined),
       });
     });
 
@@ -2334,6 +2215,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 submittedCount: Math.max(existing?.submittedCount || 0, Number(item.submittedCount) || 0),
                 createdAt: item.createdAt || existing?.createdAt,
                 hasSchedule: Boolean(item.hasSchedule ?? existing?.hasSchedule),
+                subjectMaxScores: normalizeSubjectMaxScores(
+                  item.subjectMaxScores ?? existing?.subjectMaxScores
+                ),
+                enabledSubjects: normalizeEnabledSubjects(
+                  item.enabledSubjects ?? existing?.enabledSubjects
+                ),
               });
             });
           }
@@ -2372,7 +2259,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, [isAdmin, isStorageHydrated, periodicTests.length, availableTestTitles.length]);
 
   // Editing functions for /admin & /edit (newly created tests default to isPublished: false)
-  const addPeriodicTest = async (title: string, date: string) => {
+  const addPeriodicTest = async (
+    title: string,
+    date: string,
+    subjectMaxScores?: Record<string, number>,
+    enabledSubjects?: string[]
+  ) => {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) return;
 
@@ -2386,12 +2278,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setActiveTestTitle(trimmedTitle);
 
     const existing = periodicTests.find((p) => p.title === trimmedTitle);
+    const normalizedMaxScores = normalizeSubjectMaxScores(
+      subjectMaxScores ?? existing?.subjectMaxScores
+    );
+    const normalizedEnabledSubjects = normalizeEnabledSubjects(
+      enabledSubjects ?? existing?.enabledSubjects
+    );
     const schedule: PeriodicTestSchedule = {
       id: existing ? existing.id : `periodic-${Date.now()}`,
       title: trimmedTitle,
       date: date || '',
       isPublished: existing ? Boolean(existing.isPublished) : false,
       createdAt: existing?.createdAt || new Date().toISOString(),
+      subjectMaxScores: normalizedMaxScores,
+      enabledSubjects: normalizedEnabledSubjects,
     };
 
     let nextSchedules: PeriodicTestSchedule[] = [];
@@ -2431,7 +2331,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     testId: string,
     oldTitle: string,
     newTitle: string,
-    newDate: string
+    newDate: string,
+    subjectMaxScores?: Record<string, number>,
+    enabledSubjects?: string[]
   ) => {
     const trimmedOld = oldTitle.trim();
     const trimmedNew = newTitle.trim();
@@ -2445,6 +2347,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       testId && !testId.startsWith('record-only-')
         ? testId
         : existing?.id || `periodic-${Date.now()}`;
+    const normalizedMaxScores = normalizeSubjectMaxScores(
+      subjectMaxScores ?? existing?.subjectMaxScores
+    );
+    const normalizedEnabledSubjects = normalizeEnabledSubjects(
+      enabledSubjects ?? existing?.enabledSubjects
+    );
 
     const updatedSchedule: PeriodicTestSchedule = {
       id: resolvedId,
@@ -2452,6 +2360,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       date: newDate || '',
       isPublished: currentPublished,
       createdAt: existing?.createdAt || new Date().toISOString(),
+      subjectMaxScores: normalizedMaxScores,
+      enabledSubjects: normalizedEnabledSubjects,
     };
 
     deletedTestTitlesRef.current.delete(trimmedNew);
@@ -2468,19 +2378,34 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return next;
     });
 
-    if (trimmedOld && trimmedOld !== trimmedNew) {
-      setTestRecords((prev) => {
-        const next = prev.map((r) =>
-          r.testTitle.trim() === trimmedOld
-            ? { ...r, testTitle: trimmedNew, testDate: newDate || r.testDate }
-            : r
-        );
+    setTestRecords((prev) => {
+      let didUpdate = false;
+      const next = prev.map((r) => {
+        const titleMatch =
+          (trimmedOld && r.testTitle.trim() === trimmedOld) || r.testTitle.trim() === trimmedNew;
+        if (!titleMatch) return r;
+        didUpdate = true;
+        const renamed = {
+          ...r,
+          testTitle: trimmedNew,
+          testDate: newDate || r.testDate,
+        };
+        return applyOfficialMaxScoresToRecord(renamed, normalizedMaxScores, {
+          clampScoresToMax: false,
+          customSubjects,
+          touchUpdatedAt: true,
+        });
+      });
+      if (didUpdate) {
         setPersistentItem(
           STORAGE_KEYS.TEST_RECORDS,
           next.filter((r) => r.studentNumber === currentStudentNum)
         );
-        return next;
-      });
+      }
+      return didUpdate ? next : prev;
+    });
+
+    if (trimmedOld && trimmedOld !== trimmedNew) {
       setLeaderboardTestTitles((prev) =>
         prev.map((t) => (t.trim() === trimmedOld ? trimmedNew : t))
       );
@@ -2490,7 +2415,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     await clearDeletedTestTombstone(trimmedNew);
-    await renamePeriodicTestInCloud(resolvedId, trimmedOld, trimmedNew, newDate, currentPublished);
+    await renamePeriodicTestInCloud(
+      resolvedId,
+      trimmedOld,
+      trimmedNew,
+      newDate,
+      currentPublished,
+      normalizedMaxScores,
+      normalizedEnabledSubjects
+    );
 
     if (!isStaticDeployment() && adminToken) {
       await fetch('/api/admin/tests', {
@@ -2505,9 +2438,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           oldTitle: trimmedOld,
           date: newDate,
           isPublished: currentPublished,
+          subjectMaxScores: normalizedMaxScores,
+          enabledSubjects: normalizedEnabledSubjects,
         }),
       });
     }
+    setStandingRefreshTick((t) => t + 1);
     await refreshAdminTests();
   };
 
@@ -2527,6 +2463,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       existing?.id ||
       (testId && !testId.startsWith('record-only-') ? testId : `periodic-${Date.now()}`);
     const resolvedDate = date || existing?.date || '';
+    const normalizedMaxScores = normalizeSubjectMaxScores(existing?.subjectMaxScores);
+    const normalizedEnabledSubjects = normalizeEnabledSubjects(existing?.enabledSubjects);
 
     const updatedSchedule: PeriodicTestSchedule = {
       id: resolvedId,
@@ -2534,6 +2472,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       date: resolvedDate,
       isPublished: Boolean(isPublished),
       createdAt: existing?.createdAt || new Date().toISOString(),
+      subjectMaxScores: normalizedMaxScores,
+      enabledSubjects: normalizedEnabledSubjects,
     };
 
     setPeriodicTests((prev) => {
@@ -2870,8 +2810,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           prev.forEach((p) => { if (p?.id) map.set(p.id, p); });
           parsed.periodicTests.forEach((p: PeriodicTestSchedule) => {
             if (p && p.id && p.title) {
-              map.set(p.id, p);
-              savePeriodicTestToCloud(p).catch(() => {});
+              const normalizedSchedule: PeriodicTestSchedule = {
+                ...p,
+                subjectMaxScores: normalizeSubjectMaxScores(p.subjectMaxScores),
+                enabledSubjects: normalizeEnabledSubjects(p.enabledSubjects),
+              };
+              map.set(p.id, normalizedSchedule);
+              savePeriodicTestToCloud(normalizedSchedule).catch(() => {});
             }
           });
           const merged = Array.from(map.values()).sort((a, b) =>

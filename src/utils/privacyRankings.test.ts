@@ -197,3 +197,81 @@ test('selectable baseline comparison picks lowest-average other test by default 
   assert.equal(baselineForT1?.id, 't2');
   assert.equal(calculateRateDeltaAgainstBaseline(t1, baselineForT1), -8.0);
 });
+
+import {
+  DEFAULT_SUBJECTS,
+  normalizeSubjectMaxScores,
+  getOfficialSubjectMaxScore,
+  applyOfficialMaxScoresToRecord,
+} from '../constants/subjects.js';
+import type { TestRecord } from '../types/index.js';
+
+test('normalizeSubjectMaxScores defaults all 11 standard subjects to 100 and accepts valid overrides', () => {
+  const defaults = normalizeSubjectMaxScores();
+  assert.equal(Object.keys(defaults).length, DEFAULT_SUBJECTS.length);
+  for (const subj of DEFAULT_SUBJECTS) {
+    assert.equal(defaults[subj.label], 100);
+  }
+
+  const overridden = normalizeSubjectMaxScores({
+    国語: 150,
+    math: 200,
+    英語: -10,
+    化学: 0,
+  });
+  assert.equal(overridden['国語'], 150);
+  assert.equal(overridden['数学'], 200);
+  assert.equal(overridden['英語'], 100);
+  assert.equal(overridden['化学'], 100);
+});
+
+test('getOfficialSubjectMaxScore enforces admin schedule max for standard subjects and falls back for custom subjects', () => {
+  const scheduleMax = normalizeSubjectMaxScores({ 数学: 200, 英語: 150 });
+
+  // Standard subjects ignore client-provided customFallbackMax
+  assert.equal(getOfficialSubjectMaxScore(scheduleMax, 'math', '数学', 999), 200);
+  assert.equal(getOfficialSubjectMaxScore(scheduleMax, 'english', '英語', 50), 150);
+  assert.equal(getOfficialSubjectMaxScore(scheduleMax, 'japanese', '国語', 300), 100);
+
+  // Custom subject uses customFallbackMax when valid, otherwise defaults to 100
+  assert.equal(getOfficialSubjectMaxScore(scheduleMax, 'custom_123', '情報Ⅰ', 50), 50);
+  assert.equal(getOfficialSubjectMaxScore(scheduleMax, 'custom_123', '情報Ⅰ', undefined), 100);
+});
+
+test('applyOfficialMaxScoresToRecord recalculates totalMaxScore, maxScores, subjectDetails, and averageScore', () => {
+  const baseRecord: TestRecord = {
+    id: 'rec-1',
+    testTitle: '2学期中間テスト',
+    testDate: '2026-10-15',
+    studentNumber: 1,
+    scores: { japanese: 90, math: 160, english: 120 },
+    maxScores: { japanese: 100, math: 100, english: 100 },
+    totalScore: 370,
+    totalMaxScore: 300,
+    subjectCount: 3,
+    averageScore: 123.3,
+  };
+
+  // Admin recalculation mode (clampScoresToMax: false) updates maxScores & totalMaxScore without wiping scores
+  const officialMax = normalizeSubjectMaxScores({ 国語: 100, 数学: 200, 英語: 150 });
+  const recalculated = applyOfficialMaxScoresToRecord(baseRecord, officialMax, {
+    clampScoresToMax: false,
+  });
+
+  assert.equal(recalculated.totalScore, 370);
+  assert.equal(recalculated.totalMaxScore, 450);
+  assert.equal(recalculated.maxScores?.math, 200);
+  assert.equal(recalculated.maxScores?.english, 150);
+  assert.equal(recalculated.subjectDetails?.find((d) => d.subjectKey === 'math')?.maxScore, 200);
+
+  // Student submission mode (clampScoresToMax: true) enforces upper bound against official max
+  const loweredMax = normalizeSubjectMaxScores({ 国語: 100, 数学: 100, 英語: 100 });
+  const clamped = applyOfficialMaxScoresToRecord(baseRecord, loweredMax, {
+    clampScoresToMax: true,
+  });
+  assert.equal(clamped.scores.math, 100);
+  assert.equal(clamped.scores.english, 100);
+  assert.equal(clamped.totalScore, 290);
+  assert.equal(clamped.totalMaxScore, 300);
+});
+

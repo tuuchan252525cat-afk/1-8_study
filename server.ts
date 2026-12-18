@@ -501,6 +501,164 @@ function saveServerStorage(patch: Partial<ServerData>): ServerData {
 
 const SERVER_PUBLIC_TOP_LIMIT = 5;
 
+const SERVER_STANDARD_SUBJECTS: Array<{ key: string; label: string }> = [
+  { key: 'japanese', label: '国語' },
+  { key: 'math', label: '数学' },
+  { key: 'english', label: '英語' },
+  { key: 'geography', label: '地理' },
+  { key: 'history', label: '歴史' },
+  { key: 'biology', label: '生物' },
+  { key: 'chemistry', label: '化学' },
+  { key: 'physics', label: '物理' },
+  { key: 'home', label: '家庭' },
+  { key: 'kimiron', label: 'きみろん' },
+  { key: 'other', label: 'その他' },
+];
+
+const SERVER_KEY_TO_LABEL: Record<string, string> = Object.fromEntries(
+  SERVER_STANDARD_SUBJECTS.map((s) => [s.key, s.label])
+);
+const SERVER_LABEL_TO_KEY: Record<string, string> = Object.fromEntries(
+  SERVER_STANDARD_SUBJECTS.map((s) => [s.label, s.key])
+);
+
+function createDefaultServerSubjectMaxScores(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const s of SERVER_STANDARD_SUBJECTS) {
+    out[s.label] = 100;
+  }
+  return out;
+}
+
+function normalizeServerSubjectMaxScores(raw: any): Record<string, number> {
+  const normalized = createDefaultServerSubjectMaxScores();
+  if (!raw || typeof raw !== 'object') return normalized;
+  for (const s of SERVER_STANDARD_SUBJECTS) {
+    const candidate = raw[s.label] ?? raw[s.key];
+    const parsed = Math.floor(Number(candidate));
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 10000) {
+      normalized[s.label] = parsed;
+    }
+  }
+  return normalized;
+}
+
+const SERVER_DEFAULT_ENABLED_SUBJECTS: string[] = SERVER_STANDARD_SUBJECTS.map((s) => s.label);
+
+function normalizeServerEnabledSubjects(raw: any): string[] {
+  if (!Array.isArray(raw)) {
+    return [...SERVER_DEFAULT_ENABLED_SUBJECTS];
+  }
+  const selectedLabels = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (SERVER_KEY_TO_LABEL[trimmed]) {
+      selectedLabels.add(SERVER_KEY_TO_LABEL[trimmed]);
+    } else if (SERVER_LABEL_TO_KEY[trimmed]) {
+      selectedLabels.add(trimmed);
+    }
+  }
+  const ordered = SERVER_STANDARD_SUBJECTS.filter((s) => selectedLabels.has(s.label)).map(
+    (s) => s.label
+  );
+  return ordered.length > 0 ? ordered : [...SERVER_DEFAULT_ENABLED_SUBJECTS];
+}
+
+function getServerOfficialSubjectMaxScore(
+  subjectMaxScores: Record<string, number | undefined> | undefined,
+  subjectKey: string,
+  subjectLabel?: string,
+  customFallbackMax?: number
+): number {
+  const resolvedLabel = SERVER_KEY_TO_LABEL[subjectKey] || subjectLabel || subjectKey;
+  const resolvedKey = SERVER_LABEL_TO_KEY[resolvedLabel] || subjectKey;
+  const isStandard = Boolean(SERVER_KEY_TO_LABEL[subjectKey] || (subjectLabel && SERVER_LABEL_TO_KEY[subjectLabel]));
+
+  if (subjectMaxScores && typeof subjectMaxScores === 'object') {
+    const rawVal =
+      subjectMaxScores[resolvedLabel] ??
+      subjectMaxScores[resolvedKey] ??
+      subjectMaxScores[subjectKey];
+    const parsed = Math.floor(Number(rawVal));
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return parsed;
+    }
+  }
+
+  if (isStandard) return 100;
+  const parsedCustom = Math.floor(Number(customFallbackMax));
+  return Number.isFinite(parsedCustom) && parsedCustom >= 1 ? parsedCustom : 100;
+}
+
+function applyServerOfficialMaxScoresToRecord(
+  record: any,
+  subjectMaxScores: Record<string, number | undefined> | undefined,
+  clampScoresToMax: boolean,
+  customSubjects: any[] = []
+): any {
+  if (!record || !record.scores || typeof record.scores !== 'object') {
+    return record;
+  }
+
+  const nextScores: Record<string, number> = {};
+  const nextMaxScores: Record<string, number> = {};
+  const nextDetails: Array<{ subjectKey: string; subject: string; score: number; maxScore: number }> = [];
+
+  for (const [key, rawScore] of Object.entries(record.scores)) {
+    if (rawScore === undefined || rawScore === null) continue;
+    const existingDetail = Array.isArray(record.subjectDetails)
+      ? record.subjectDetails.find((d: any) => d?.subjectKey === key)
+      : undefined;
+    const customMatch = Array.isArray(customSubjects)
+      ? customSubjects.find((s: any) => s?.key === key)
+      : undefined;
+    const label =
+      SERVER_KEY_TO_LABEL[key] ||
+      existingDetail?.subject ||
+      customMatch?.label ||
+      key ||
+      'その他';
+    const fallbackCustomMax = record.maxScores?.[key] ?? existingDetail?.maxScore;
+    const officialMax = getServerOfficialSubjectMaxScore(
+      subjectMaxScores,
+      key,
+      label,
+      Number(fallbackCustomMax)
+    );
+    const numericScore = Math.max(0, Math.floor(Number(rawScore) || 0));
+    const finalScore = clampScoresToMax ? Math.min(officialMax, numericScore) : numericScore;
+
+    nextScores[key] = finalScore;
+    nextMaxScores[key] = officialMax;
+    nextDetails.push({
+      subjectKey: key,
+      subject: label,
+      score: finalScore,
+      maxScore: officialMax,
+    });
+  }
+
+  if (nextDetails.length === 0) return record;
+
+  const totalScore = nextDetails.reduce((acc, d) => acc + d.score, 0);
+  const totalMaxScore = Math.max(1, nextDetails.reduce((acc, d) => acc + d.maxScore, 0));
+  const subjectCount = Math.max(1, nextDetails.length);
+  const averageScore = calcServerSubjectAverage(totalScore, subjectCount);
+
+  return {
+    ...record,
+    scores: nextScores,
+    maxScores: nextMaxScores,
+    subjectDetails: nextDetails,
+    subjectCount,
+    averageScore,
+    totalScore,
+    totalMaxScore,
+  };
+}
+
 function getServerRecordMaxScore(r: any): number {
   if (typeof r?.totalMaxScore === 'number' && r.totalMaxScore > 0) {
     return r.totalMaxScore;
@@ -687,6 +845,8 @@ app.get('/api/admin/tests', requireAdmin, (_req, res) => {
       title,
       date: p.date || '',
       isPublished: Boolean(p.isPublished),
+      subjectMaxScores: normalizeServerSubjectMaxScores(p.subjectMaxScores),
+      enabledSubjects: normalizeServerEnabledSubjects(p.enabledSubjects),
       submittedCount: countsByTitle.get(title) || 0,
       createdAt: p.createdAt,
       hasSchedule: true,
@@ -700,6 +860,8 @@ app.get('/api/admin/tests', requireAdmin, (_req, res) => {
         title,
         date: '',
         isPublished: false,
+        subjectMaxScores: createDefaultServerSubjectMaxScores(),
+        enabledSubjects: [...SERVER_DEFAULT_ENABLED_SUBJECTS],
         submittedCount: count,
         hasSchedule: false,
       });
@@ -732,11 +894,20 @@ app.post('/api/admin/tests', requireAdmin, (req, res) => {
       (p: any) => p.id === id || (oldTitle && p.title === oldTitle) || p.title === title
     );
 
+    const normalizedSubjectMaxScores = normalizeServerSubjectMaxScores(
+      req.body?.subjectMaxScores ?? existing?.subjectMaxScores
+    );
+    const normalizedEnabledSubjects = normalizeServerEnabledSubjects(
+      req.body?.enabledSubjects ?? existing?.enabledSubjects
+    );
+
     const nextSchedule = {
       id: existing?.id || id,
       title,
       date,
       isPublished: requestedPublished !== undefined ? requestedPublished : Boolean(existing?.isPublished),
+      subjectMaxScores: normalizedSubjectMaxScores,
+      enabledSubjects: normalizedEnabledSubjects,
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
 
@@ -747,14 +918,23 @@ app.post('/api/admin/tests', requireAdmin, (req, res) => {
       nextSchedule,
     ].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
-    let nextTestRecords = current.testRecords || [];
-    if (oldTitle && oldTitle !== title) {
-      nextTestRecords = nextTestRecords.map((r: any) =>
-        r?.testTitle === oldTitle
-          ? { ...r, testTitle: title, testDate: date || r.testDate, updatedAt: new Date().toISOString() }
-          : r
+    const nowIso = new Date().toISOString();
+    const nextTestRecords = (current.testRecords || []).map((r: any) => {
+      const rTitle = typeof r?.testTitle === 'string' ? r.testTitle.trim() : '';
+      const matchesTarget = (oldTitle && rTitle === oldTitle) || rTitle === title;
+      if (!matchesTarget) return r;
+      return applyServerOfficialMaxScoresToRecord(
+        {
+          ...r,
+          testTitle: title,
+          testDate: date || r.testDate,
+          updatedAt: nowIso,
+        },
+        normalizedSubjectMaxScores,
+        false,
+        current.customSubjects
       );
-    }
+    });
 
     saveServerStorage({
       periodicTests: nextPeriodicTests,
@@ -785,12 +965,19 @@ app.patch('/api/admin/tests/publish', requireAdmin, (req, res) => {
     );
 
     const updatedSchedule = existing
-      ? { ...existing, isPublished }
+      ? {
+          ...existing,
+          isPublished,
+          subjectMaxScores: normalizeServerSubjectMaxScores(existing.subjectMaxScores),
+          enabledSubjects: normalizeServerEnabledSubjects(existing.enabledSubjects),
+        }
       : {
           id: testId && !testId.startsWith('record-only-') ? testId : `periodic-${Date.now()}`,
           title,
           date,
           isPublished,
+          subjectMaxScores: createDefaultServerSubjectMaxScores(),
+          enabledSubjects: [...SERVER_DEFAULT_ENABLED_SUBJECTS],
           createdAt: new Date().toISOString(),
         };
 
@@ -1041,25 +1228,44 @@ app.post('/api/data/sync', (req, res) => {
     (clientData.quizzes || []).forEach((q) => { if (q?.id) quizzesMap.set(q.id, q); });
     const mergedQuizzes = Array.from(quizzesMap.values());
 
-    // Union merge periodic tests (excluding deleted; preserve existing server isPublished flag)
+    // Union merge periodic tests (excluding deleted; server authority preserves isPublished & subjectMaxScores)
     const periodicMap = new Map<string, any>();
     (serverData.periodicTests || []).forEach((p) => {
       if (p?.id && p?.title && !deletedSet.has(p.title)) {
-        periodicMap.set(p.id, { ...p, isPublished: Boolean(p.isPublished) });
+        periodicMap.set(p.id, {
+          ...p,
+          isPublished: Boolean(p.isPublished),
+          subjectMaxScores: normalizeServerSubjectMaxScores(p.subjectMaxScores),
+          enabledSubjects: normalizeServerEnabledSubjects(p.enabledSubjects),
+        });
       }
     });
     (clientData.periodicTests || []).forEach((p) => {
       if (p?.id && p?.title && !deletedSet.has(p.title)) {
         const existing = periodicMap.get(p.id);
-        periodicMap.set(p.id, {
-          ...p,
-          isPublished: existing ? Boolean(existing.isPublished) : false,
-        });
+        if (!existing) {
+          periodicMap.set(p.id, {
+            ...p,
+            isPublished: false,
+            subjectMaxScores: normalizeServerSubjectMaxScores(p.subjectMaxScores),
+            enabledSubjects: normalizeServerEnabledSubjects(p.enabledSubjects),
+          });
+        }
       }
     });
     const mergedPeriodicTests = Array.from(periodicMap.values());
+    const scheduleByTitle = new Map<string, any>();
+    mergedPeriodicTests.forEach((p) => {
+      if (p?.title) scheduleByTitle.set(String(p.title).trim(), p);
+    });
 
-    // Union merge test records on disk (excluding deleted test titles)
+    // Union merge custom subjects before normalizing records
+    const subjectsMap = new Map<string, any>();
+    (serverData.customSubjects || []).forEach((s) => { if (s?.key) subjectsMap.set(s.key, s); });
+    (clientData.customSubjects || []).forEach((s) => { if (s?.key) subjectsMap.set(s.key, s); });
+    const mergedSubjects = Array.from(subjectsMap.values());
+
+    // Union merge test records on disk (excluding deleted test titles) without clamping or deleting existing registered scores
     const recordsMap = new Map<string, any>();
     (serverData.testRecords || []).forEach((r) => {
       if (r?.testTitle && r?.studentNumber !== undefined && !deletedSet.has(r.testTitle)) {
@@ -1068,7 +1274,23 @@ app.post('/api/data/sync', (req, res) => {
     });
     (clientData.testRecords || []).forEach((r) => {
       if (r?.testTitle && r?.studentNumber !== undefined && !deletedSet.has(r.testTitle)) {
-        recordsMap.set(`${r.testTitle}__${r.studentNumber}`, r);
+        const key = `${r.testTitle}__${r.studentNumber}`;
+        const existingServerRec = recordsMap.get(key);
+        const existingUpdated = String(existingServerRec?.updatedAt || '');
+        const incomingUpdated = String(r?.updatedAt || '');
+        if (existingServerRec && existingUpdated && (!incomingUpdated || existingUpdated > incomingUpdated)) {
+          return;
+        }
+        const officialSchedule = scheduleByTitle.get(String(r.testTitle).trim());
+        const normalizedRecord = officialSchedule
+          ? applyServerOfficialMaxScoresToRecord(
+              r,
+              officialSchedule.subjectMaxScores,
+              false,
+              mergedSubjects
+            )
+          : r;
+        recordsMap.set(key, normalizedRecord);
       }
     });
     const mergedRecords = Array.from(recordsMap.values());
@@ -1078,12 +1300,6 @@ app.post('/api/data/sync', (req, res) => {
     (serverData.posts || []).forEach((p) => { if (p?.id && !isOctoberPost(p)) postsMap.set(p.id, p); });
     (clientData.posts || []).forEach((p) => { if (p?.id && !isOctoberPost(p)) postsMap.set(p.id, p); });
     const mergedPosts = Array.from(postsMap.values());
-
-    // Union merge custom subjects
-    const subjectsMap = new Map<string, any>();
-    (serverData.customSubjects || []).forEach((s) => { if (s?.key) subjectsMap.set(s.key, s); });
-    (clientData.customSubjects || []).forEach((s) => { if (s?.key) subjectsMap.set(s.key, s); });
-    const mergedSubjects = Array.from(subjectsMap.values());
 
     // Union merge quiz submissions
     const subsMap = new Map<string, any>();

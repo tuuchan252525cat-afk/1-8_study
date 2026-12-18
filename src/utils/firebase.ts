@@ -27,9 +27,15 @@ import {
   calcSubjectAverage,
   getRecordSubjectCount,
   resolveRecordMaxScore,
+  calculateLowestAverageRateDelta,
   calculateAnonymousRankingsFromEntries,
   calculateAnonymousGrowthFromEntries,
 } from './privacyRankings';
+import {
+  normalizeSubjectMaxScores,
+  normalizeEnabledSubjects,
+  applyOfficialMaxScoresToRecord,
+} from '../constants/subjects';
 import { Student, StudyMaterial, StudentPrediction, WeeklyQuiz, TestRecord, ForumPost, QuizResult, PeriodicTestSchedule } from '../types';
 
 /**
@@ -58,13 +64,74 @@ const app = !getApps().length ? initializeApp(FIREBASE_CONFIG) : getApp();
 export const db: Firestore = getFirestore(app, FIREBASE_CONFIG.firestoreDatabaseId);
 export const auth = getAuth(app);
 
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+let firestoreQuotaExceededUntil = 0;
+let hasLoggedQuotaWarning = false;
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err) return false;
+  const code = typeof err === 'object' && err !== null ? String((err as any).code || '') : '';
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as any).message)
+        : String(err);
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('Free daily read units') ||
+    msg.includes('Free daily write units')
+  );
+}
+
+export function isFirestoreQuotaExceeded(): boolean {
+  if (firestoreQuotaExceededUntil === 0) return false;
+  if (Date.now() > firestoreQuotaExceededUntil) {
+    firestoreQuotaExceededUntil = 0;
+    hasLoggedQuotaWarning = false;
+    return false;
+  }
+  return true;
+}
+
+export function markFirestoreQuotaExceeded(err?: unknown): void {
+  firestoreQuotaExceededUntil = Date.now() + QUOTA_COOLDOWN_MS;
+  if (!hasLoggedQuotaWarning) {
+    hasLoggedQuotaWarning = true;
+    console.warn(
+      '[Firebase] Firestore daily quota limit reached; pausing cloud sync and using local/server storage.',
+      err instanceof Error ? err.message : err || ''
+    );
+  }
+}
+
+export function resetFirestoreQuotaFlag(): void {
+  firestoreQuotaExceededUntil = 0;
+  hasLoggedQuotaWarning = false;
+}
+
+function handleFirestoreReadIssue(context: string, err: unknown): void {
+  if (isQuotaExceededError(err)) {
+    markFirestoreQuotaExceeded(err);
+    return;
+  }
+  console.warn(`[Firebase] ${context}:`, err instanceof Error ? err.message : String(err));
+}
+
 // Validate initial Firestore server connectivity on boot
 async function validateFirestoreConnection() {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markFirestoreQuotaExceeded(error);
+      return;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration: client is offline.');
+      console.warn('Please check your Firebase configuration: client is offline.');
     }
   }
 }
@@ -278,12 +345,17 @@ export async function resolveMaterialFileData(
  * Saves a study material directly to Firebase Firestore (with automatic 700KB chunk splitting for files up to 5MB).
  */
 export async function saveMaterialToCloud(material: StudyMaterial): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     await saveDocumentWithChunking(COLLECTIONS.MATERIALS, material);
     console.info(`[Firebase] Successfully saved material to Firestore: ${material.id} (${material.title})`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to save material to Firestore:', errorMsg, material);
+    console.warn('[Firebase] Failed to save material to Firestore:', errorMsg, material);
     throw new Error(`Firestore保存エラー: ${errorMsg}`);
   }
 }
@@ -292,6 +364,7 @@ export async function saveMaterialToCloud(material: StudyMaterial): Promise<void
  * Deletes a study material and its chunk subcollection from Firebase Firestore.
  */
 export async function deleteMaterialFromCloud(materialId: string): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docId = toSafeFirestoreId(materialId);
     await deleteAllChunksForDoc(COLLECTIONS.MATERIALS, docId);
@@ -299,8 +372,12 @@ export async function deleteMaterialFromCloud(materialId: string): Promise<void>
     reassembledChunkCache.delete(`${COLLECTIONS.MATERIALS}:${docId}`);
     console.info(`[Firebase] Deleted material from Firestore: ${materialId}`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to delete material from Firestore:', errorMsg);
+    console.warn('[Firebase] Failed to delete material from Firestore:', errorMsg);
     throw new Error(`Firestore削除エラー: ${errorMsg}`);
   }
 }
@@ -310,8 +387,9 @@ export async function deleteMaterialFromCloud(materialId: string): Promise<void>
  * No user-specific filter or where clause is applied, ensuring all users & devices see all shared materials.
  */
 export async function fetchMaterialsFromCloud(): Promise<StudyMaterial[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.MATERIALS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.MATERIALS), limit(100)));
     const list: StudyMaterial[] = [];
     snap.forEach((d) => {
       const item = d.data() as StudyMaterial;
@@ -322,24 +400,23 @@ export async function fetchMaterialsFromCloud(): Promise<StudyMaterial[]> {
     list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
     return list;
   } catch (err: any) {
-    const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Error fetching materials from cloud:', errorMsg);
-    throw new Error(`Firestoreデータ取得エラー: ${errorMsg}`);
+    handleFirestoreReadIssue('Error fetching materials from cloud', err);
+    return [];
   }
 }
 
 /**
  * Subscribes to real-time updates for study materials across all devices (PCs, tablets, smartphones).
- * Broad collection listener without any user-specific or device-specific filtering.
  */
 export function subscribeToMaterials(
   onUpdate: (materials: StudyMaterial[]) => void,
   onError?: (error: Error) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.MATERIALS);
+    const q = query(collection(db, COLLECTIONS.MATERIALS), limit(100));
     const unsubscribe = onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const list: StudyMaterial[] = [];
         snapshot.forEach((d) => {
@@ -348,23 +425,25 @@ export function subscribeToMaterials(
             list.push(item);
           }
         });
-        // Sort newest first
         list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore real-time materials subscription error:', error);
+        handleFirestoreReadIssue('materials subscription', error);
         if (onError) {
-          onError(new Error(`リアルタイム同期エラー: ${error.message}`));
+          onError(
+            new Error(
+              isQuotaExceededError(error)
+                ? 'Firestoreの日次読み取り上限に達しました（ローカル・サーバー保存で継続動作中）'
+                : `リアルタイム同期エラー: ${error.message}`
+            )
+          );
         }
       }
     );
     return unsubscribe;
   } catch (e: any) {
-    console.error('Failed to attach Firestore listener:', e);
-    if (onError) {
-      onError(new Error(`Firestore接続初期化エラー: ${e?.message || String(e)}`));
-    }
+    handleFirestoreReadIssue('Failed to attach materials listener', e);
     return () => {};
   }
 }
@@ -374,6 +453,7 @@ export function subscribeToMaterials(
  * Keyed by attendanceNumber as a string (e.g., "5").
  */
 export async function saveStudentToCloud(studentData: Partial<Student> & { attendanceNumber: number }): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const payload = sanitizeForFirestore({
       attendanceNumber: studentData.attendanceNumber,
@@ -388,8 +468,12 @@ export async function saveStudentToCloud(studentData: Partial<Student> & { atten
     await setDoc(docRef, payload, { merge: true });
     console.info(`[Firebase] Saved account #${studentData.attendanceNumber} to cloud:`, studentData.nickname);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error(`[Firebase] Failed to save account #${studentData.attendanceNumber}:`, errorMsg);
+    console.warn(`[Firebase] Failed to save account #${studentData.attendanceNumber}:`, errorMsg);
     throw new Error(`アカウントのクラウド保存エラー: ${errorMsg}`);
   }
 }
@@ -398,8 +482,9 @@ export async function saveStudentToCloud(studentData: Partial<Student> & { atten
  * Fetches all student & teacher account profiles from Firebase Firestore once.
  */
 export async function fetchStudentsFromCloud(): Promise<Partial<Student>[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.STUDENTS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.STUDENTS), limit(60)));
     const list: Partial<Student>[] = [];
     snap.forEach((d) => {
       const data = d.data();
@@ -416,8 +501,7 @@ export async function fetchStudentsFromCloud(): Promise<Partial<Student>[]> {
     });
     return list;
   } catch (err: any) {
-    const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Error fetching students from cloud:', errorMsg);
+    handleFirestoreReadIssue('Error fetching students from cloud', err);
     return [];
   }
 }
@@ -429,10 +513,11 @@ export function subscribeToStudents(
   onUpdate: (students: Partial<Student>[]) => void,
   onError?: (error: Error) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.STUDENTS);
+    const q = query(collection(db, COLLECTIONS.STUDENTS), limit(60));
     const unsubscribe = onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const list: Partial<Student>[] = [];
         snapshot.forEach((d) => {
@@ -451,7 +536,7 @@ export function subscribeToStudents(
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore students real-time subscription error:', error);
+        handleFirestoreReadIssue('students subscription', error);
         if (onError) {
           onError(new Error(`生徒データ同期エラー: ${error.message}`));
         }
@@ -459,7 +544,7 @@ export function subscribeToStudents(
     );
     return unsubscribe;
   } catch (e: any) {
-    console.error('Failed to attach students Firestore listener:', e);
+    handleFirestoreReadIssue('Failed to attach students listener', e);
     return () => {};
   }
 }
@@ -468,12 +553,17 @@ export function subscribeToStudents(
  * Saves a student-created test prediction to Firebase Firestore (with automatic chunk splitting for files up to 5MB).
  */
 export async function saveStudentPredictionToCloud(prediction: StudentPrediction): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     await saveDocumentWithChunking(COLLECTIONS.STUDENT_PREDICTIONS, prediction);
     console.info(`[Firebase] Saved student prediction to Firestore: ${prediction.id} (${prediction.title})`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to save student prediction to Firestore:', errorMsg);
+    console.warn('[Firebase] Failed to save student prediction to Firestore:', errorMsg);
     throw new Error(`予想問題のクラウド保存エラー: ${errorMsg}`);
   }
 }
@@ -482,6 +572,7 @@ export async function saveStudentPredictionToCloud(prediction: StudentPrediction
  * Deletes a student prediction and its chunk subcollection from Firebase Firestore.
  */
 export async function deleteStudentPredictionFromCloud(predictionId: string): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docId = toSafeFirestoreId(predictionId);
     await deleteAllChunksForDoc(COLLECTIONS.STUDENT_PREDICTIONS, docId);
@@ -489,8 +580,12 @@ export async function deleteStudentPredictionFromCloud(predictionId: string): Pr
     reassembledChunkCache.delete(`${COLLECTIONS.STUDENT_PREDICTIONS}:${docId}`);
     console.info(`[Firebase] Deleted student prediction from Firestore: ${predictionId}`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to delete student prediction from Firestore:', errorMsg);
+    console.warn('[Firebase] Failed to delete student prediction from Firestore:', errorMsg);
     throw new Error(`予想問題の削除エラー: ${errorMsg}`);
   }
 }
@@ -499,8 +594,9 @@ export async function deleteStudentPredictionFromCloud(predictionId: string): Pr
  * Fetches all student predictions from Firebase Firestore.
  */
 export async function fetchStudentPredictionsFromCloud(): Promise<StudentPrediction[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.STUDENT_PREDICTIONS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.STUDENT_PREDICTIONS), limit(100)));
     const list: StudentPrediction[] = [];
     snap.forEach((d) => {
       const item = d.data() as StudentPrediction;
@@ -511,8 +607,7 @@ export async function fetchStudentPredictionsFromCloud(): Promise<StudentPredict
     list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
     return list;
   } catch (err: any) {
-    const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Error fetching student predictions from cloud:', errorMsg);
+    handleFirestoreReadIssue('Error fetching student predictions from cloud', err);
     return [];
   }
 }
@@ -524,10 +619,11 @@ export function subscribeToStudentPredictions(
   onUpdate: (predictions: StudentPrediction[]) => void,
   onError?: (error: Error) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.STUDENT_PREDICTIONS);
+    const q = query(collection(db, COLLECTIONS.STUDENT_PREDICTIONS), limit(100));
     const unsubscribe = onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const list: StudentPrediction[] = [];
         snapshot.forEach((d) => {
@@ -540,7 +636,7 @@ export function subscribeToStudentPredictions(
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore student predictions real-time subscription error:', error);
+        handleFirestoreReadIssue('student predictions subscription', error);
         if (onError) {
           onError(new Error(`予想問題リアルタイム同期エラー: ${error.message}`));
         }
@@ -548,7 +644,7 @@ export function subscribeToStudentPredictions(
     );
     return unsubscribe;
   } catch (e: any) {
-    console.error('Failed to attach student predictions Firestore listener:', e);
+    handleFirestoreReadIssue('Failed to attach student predictions listener', e);
     return () => {};
   }
 }
@@ -557,6 +653,7 @@ export function subscribeToStudentPredictions(
  * Saves or updates a WeeklyQuiz directly in Firebase Firestore (`quizzes` collection).
  */
 export async function saveQuizToCloud(quiz: WeeklyQuiz): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const payload = sanitizeForFirestore({
       ...quiz,
@@ -566,8 +663,12 @@ export async function saveQuizToCloud(quiz: WeeklyQuiz): Promise<void> {
     await setDoc(docRef, payload, { merge: true });
     console.info(`[Firebase] Saved quiz to Firestore: ${quiz.id} (${quiz.title})`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to save quiz to Firestore:', errorMsg, quiz);
+    console.warn('[Firebase] Failed to save quiz to Firestore:', errorMsg, quiz);
     throw new Error(`小テストのクラウド保存エラー: ${errorMsg}`);
   }
 }
@@ -576,13 +677,18 @@ export async function saveQuizToCloud(quiz: WeeklyQuiz): Promise<void> {
  * Deletes a WeeklyQuiz from Firebase Firestore (`quizzes` collection).
  */
 export async function deleteQuizFromCloud(quizId: string): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docRef = doc(db, COLLECTIONS.QUIZZES, quizId);
     await deleteDoc(docRef);
     console.info(`[Firebase] Deleted quiz from Firestore: ${quizId}`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to delete quiz from Firestore:', errorMsg);
+    console.warn('[Firebase] Failed to delete quiz from Firestore:', errorMsg);
     throw new Error(`小テストの削除エラー: ${errorMsg}`);
   }
 }
@@ -591,8 +697,9 @@ export async function deleteQuizFromCloud(quizId: string): Promise<void> {
  * Fetches all WeeklyQuizzes from Firebase Firestore once.
  */
 export async function fetchQuizzesFromCloud(): Promise<WeeklyQuiz[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.QUIZZES));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.QUIZZES), limit(100)));
     const list: WeeklyQuiz[] = [];
     snap.forEach((d) => {
       const item = d.data() as WeeklyQuiz;
@@ -602,9 +709,8 @@ export async function fetchQuizzesFromCloud(): Promise<WeeklyQuiz[]> {
     });
     return list;
   } catch (err: any) {
-    const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Error fetching quizzes from cloud:', errorMsg);
-    throw new Error(`小テストのクラウド取得エラー: ${errorMsg}`);
+    handleFirestoreReadIssue('Error fetching quizzes from cloud', err);
+    return [];
   }
 }
 
@@ -615,10 +721,11 @@ export function subscribeToQuizzes(
   onUpdate: (quizzes: WeeklyQuiz[]) => void,
   onError?: (error: Error) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.QUIZZES);
+    const q = query(collection(db, COLLECTIONS.QUIZZES), limit(100));
     const unsubscribe = onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const list: WeeklyQuiz[] = [];
         snapshot.forEach((d) => {
@@ -630,7 +737,7 @@ export function subscribeToQuizzes(
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore quizzes real-time subscription error:', error);
+        handleFirestoreReadIssue('quizzes subscription', error);
         if (onError) {
           onError(new Error(`小テストリアルタイム同期エラー: ${error.message}`));
         }
@@ -638,7 +745,7 @@ export function subscribeToQuizzes(
     );
     return unsubscribe;
   } catch (e: any) {
-    console.error('Failed to attach quizzes Firestore listener:', e);
+    handleFirestoreReadIssue('Failed to attach quizzes listener', e);
     return () => {};
   }
 }
@@ -654,6 +761,7 @@ function toSafeFirestoreId(raw: string): string {
  * Saves a student's quiz result (bestScore, attemptCount, category, quizTitle) to Firebase Firestore.
  */
 export async function saveQuizSubmissionToCloud(submission: QuizResult): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docId = toSafeFirestoreId(`${submission.quizId}_student_${submission.studentNumber}`);
     const payload = sanitizeForFirestore({
@@ -664,7 +772,7 @@ export async function saveQuizSubmissionToCloud(submission: QuizResult): Promise
     const docRef = doc(db, COLLECTIONS.QUIZ_SUBMISSIONS, docId);
     await setDoc(docRef, payload, { merge: true });
   } catch (err: any) {
-    console.error('[Firebase] Failed to save quiz submission:', err?.message || err);
+    handleFirestoreReadIssue('Failed to save quiz submission', err);
   }
 }
 
@@ -672,8 +780,9 @@ export async function saveQuizSubmissionToCloud(submission: QuizResult): Promise
  * Fetches all quiz submissions from Firebase Firestore once.
  */
 export async function fetchQuizSubmissionsFromCloud(): Promise<QuizResult[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.QUIZ_SUBMISSIONS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.QUIZ_SUBMISSIONS), limit(200)));
     const list: QuizResult[] = [];
     snap.forEach((d) => {
       const item = d.data() as QuizResult;
@@ -686,7 +795,7 @@ export async function fetchQuizSubmissionsFromCloud(): Promise<QuizResult[]> {
     });
     return list;
   } catch (err: any) {
-    console.error('[Firebase] Error fetching quiz submissions:', err?.message || err);
+    handleFirestoreReadIssue('Error fetching quiz submissions', err);
     return [];
   }
 }
@@ -697,10 +806,11 @@ export async function fetchQuizSubmissionsFromCloud(): Promise<QuizResult[]> {
 export function subscribeToQuizSubmissions(
   onUpdate: (submissions: QuizResult[]) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.QUIZ_SUBMISSIONS);
+    const q = query(collection(db, COLLECTIONS.QUIZ_SUBMISSIONS), limit(200));
     return onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const list: QuizResult[] = [];
         snapshot.forEach((d) => {
@@ -715,11 +825,11 @@ export function subscribeToQuizSubmissions(
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore quizSubmissions subscription error:', error);
+        handleFirestoreReadIssue('quizSubmissions subscription', error);
       }
     );
   } catch (e: any) {
-    console.error('Failed to attach quizSubmissions listener:', e);
+    handleFirestoreReadIssue('Failed to attach quizSubmissions listener', e);
     return () => {};
   }
 }
@@ -729,13 +839,18 @@ export function subscribeToQuizSubmissions(
  * Newly created tests default to `isPublished: false`.
  */
 export async function savePeriodicTestToCloud(schedule: PeriodicTestSchedule): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docId = toSafeFirestoreId(schedule.id);
     const isPublished = Boolean(schedule.isPublished);
+    const normalizedMaxScores = normalizeSubjectMaxScores(schedule.subjectMaxScores);
+    const normalizedEnabledSubjects = normalizeEnabledSubjects(schedule.enabledSubjects);
     const payload = sanitizeForFirestore({
       ...schedule,
       id: docId,
       isPublished,
+      subjectMaxScores: normalizedMaxScores,
+      enabledSubjects: normalizedEnabledSubjects,
     });
     const docRef = doc(db, COLLECTIONS.PERIODIC_TESTS, docId);
     await setDoc(docRef, payload, { merge: true });
@@ -765,7 +880,11 @@ export async function savePeriodicTestToCloud(schedule: PeriodicTestSchedule): P
       ),
     ]);
   } catch (err: any) {
-    console.error('[Firebase] Failed to save periodic test schedule:', err?.message || err);
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
+    console.warn('[Firebase] Failed to save periodic test schedule:', err?.message || err);
     throw new Error(`定期テスト日程のクラウド保存エラー: ${err?.message || err}`);
   }
 }
@@ -779,6 +898,7 @@ export async function setPeriodicTestPublishedInCloud(
   isPublished: boolean,
   date = ''
 ): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const trimmedTitle = (testTitle || '').trim();
     const safeDocId =
@@ -825,7 +945,11 @@ export async function setPeriodicTestPublishedInCloud(
       ]);
     }
   } catch (err: any) {
-    console.error('[Firebase] Failed to update test publication status:', err?.message || err);
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
+    console.warn('[Firebase] Failed to update test publication status:', err?.message || err);
     throw new Error(`公開設定の更新エラー: ${err?.message || err}`);
   }
 }
@@ -838,17 +962,21 @@ export async function renamePeriodicTestInCloud(
   oldTitle: string,
   newTitle: string,
   newDate: string,
-  isPublished: boolean
+  isPublished: boolean,
+  subjectMaxScores?: Record<string, number>,
+  enabledSubjects?: string[]
 ): Promise<void> {
   const trimmedOld = (oldTitle || '').trim();
   const trimmedNew = (newTitle || '').trim();
-  if (!trimmedNew) return;
+  if (!trimmedNew || isFirestoreQuotaExceeded()) return;
   try {
     const docId =
       testId && !testId.startsWith('record-only-')
         ? toSafeFirestoreId(testId)
         : toSafeFirestoreId(`periodic_${toTestLeaderboardId(trimmedNew)}`);
     const nowIso = new Date().toISOString();
+    const normalizedMaxScores = normalizeSubjectMaxScores(subjectMaxScores);
+    const normalizedEnabledSubjects = normalizeEnabledSubjects(enabledSubjects);
 
     await setDoc(
       doc(db, COLLECTIONS.PERIODIC_TESTS, docId),
@@ -857,57 +985,150 @@ export async function renamePeriodicTestInCloud(
         title: trimmedNew,
         date: newDate,
         isPublished: Boolean(isPublished),
+        subjectMaxScores: normalizedMaxScores,
+        enabledSubjects: normalizedEnabledSubjects,
         updatedAt: nowIso,
       }),
       { merge: true }
     );
 
-    if (trimmedOld && trimmedOld !== trimmedNew) {
-      const recordsSnap = await getDocs(
-        query(collection(db, COLLECTIONS.TEST_RECORDS), where('testTitle', '==', trimmedOld))
+    const newSafeLbId = toTestLeaderboardId(trimmedNew);
+    await Promise.all([
+      setDoc(
+        doc(db, COLLECTIONS.TEST_LEADERBOARDS, newSafeLbId),
+        sanitizeForFirestore({
+          id: newSafeLbId,
+          testTitle: trimmedNew.slice(0, 128),
+          isPublished: Boolean(isPublished),
+          updatedAt: nowIso,
+        }),
+        { merge: true }
+      ),
+      setDoc(
+        doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, newSafeLbId),
+        sanitizeForFirestore({
+          id: newSafeLbId,
+          testTitle: trimmedNew.slice(0, 128),
+          isPublished: Boolean(isPublished),
+          updatedAt: nowIso,
+        }),
+        { merge: true }
+      ),
+    ]);
+
+    // Query all testRecords matching trimmedOld or trimmedNew to migrate/recalculate official max scores
+    const titlesToMatch = Array.from(new Set([trimmedOld, trimmedNew].filter(Boolean)));
+    const docMap = new Map<string, any>();
+    for (const t of titlesToMatch) {
+      const snap = await getDocs(
+        query(collection(db, COLLECTIONS.TEST_RECORDS), where('testTitle', '==', t))
       );
-      const docs = recordsSnap.docs;
-      for (let i = 0; i < docs.length; i += 100) {
-        const batch = writeBatch(db);
-        docs.slice(i, i + 100).forEach((d) => {
+      snap.docs.forEach((d) => docMap.set(d.id, d));
+    }
+
+    const matchedDocs = Array.from(docMap.values());
+    const recalculatedById = new Map<string, TestRecord>();
+    const affectedStudentNumbers = new Set<number>();
+
+    for (let i = 0; i < matchedDocs.length; i += 100) {
+      const batch = writeBatch(db);
+      const chunk = matchedDocs.slice(i, i + 100);
+      chunk.forEach((d) => {
+        const raw = d.data() as TestRecord;
+        const updatedRecord = applyOfficialMaxScoresToRecord(
+          {
+            ...raw,
+            id: raw.id || d.id,
+            testTitle: trimmedNew,
+            testDate: newDate || raw.testDate,
+            updatedAt: nowIso,
+          },
+          normalizedMaxScores,
+          { clampScoresToMax: false }
+        );
+        recalculatedById.set(d.id, updatedRecord);
+        if (typeof updatedRecord.studentNumber === 'number') {
+          affectedStudentNumbers.add(updatedRecord.studentNumber);
+        }
+
+        batch.set(
+          d.ref,
+          sanitizeForFirestore({
+            testTitle: updatedRecord.testTitle,
+            testDate: updatedRecord.testDate,
+            maxScores: updatedRecord.maxScores,
+            subjectDetails: updatedRecord.subjectDetails,
+            subjectCount: updatedRecord.subjectCount,
+            averageScore: updatedRecord.averageScore,
+            totalScore: updatedRecord.totalScore,
+            totalMaxScore: updatedRecord.totalMaxScore,
+            updatedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        if (typeof updatedRecord.studentNumber === 'number') {
+          const opaqueId = toOpaqueLeaderboardEntryId(trimmedNew, updatedRecord.studentNumber);
+          const maxScore = Math.max(1, resolveRecordMaxScore(updatedRecord));
+          const scoreRate = calcRatePercent(updatedRecord.totalScore, maxScore) ?? 0;
+          const subjectCount = getRecordSubjectCount(updatedRecord);
+          const averageScore = calcSubjectAverage(updatedRecord.totalScore, subjectCount);
           batch.set(
-            d.ref,
+            doc(db, COLLECTIONS.TEST_LEADERBOARDS, newSafeLbId, 'entries', opaqueId),
             sanitizeForFirestore({
-              testTitle: trimmedNew,
-              testDate: newDate || d.data().testDate,
+              score: updatedRecord.totalScore,
+              maxScore,
+              scoreRate,
+              subjectCount,
+              averageScore,
               updatedAt: nowIso,
             }),
             { merge: true }
           );
+        }
+      });
+      await batch.commit();
+    }
+
+    // Recalculate growthLeaderboards entries for each affected student
+    for (const studentNum of affectedStudentNumbers) {
+      try {
+        const studentSnap = await getDocs(
+          query(collection(db, COLLECTIONS.TEST_RECORDS), where('studentNumber', '==', studentNum))
+        );
+        const studentRecords: TestRecord[] = [];
+        studentSnap.forEach((d) => {
+          const override = recalculatedById.get(d.id);
+          if (override) {
+            studentRecords.push(override);
+          } else {
+            const raw = d.data() as TestRecord;
+            if (raw && raw.testTitle) {
+              studentRecords.push({ ...raw, id: raw.id || d.id });
+            }
+          }
         });
-        await batch.commit();
+
+        for (const rec of studentRecords) {
+          const { rateDelta } = calculateLowestAverageRateDelta(rec, studentRecords);
+          const lbId = toTestLeaderboardId(rec.testTitle);
+          const opaqueId = toOpaqueLeaderboardEntryId(rec.testTitle, studentNum);
+          await setDoc(
+            doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, lbId, 'entries', opaqueId),
+            sanitizeForFirestore({
+              rateDelta,
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+      } catch (e) {
+        console.warn(`[Firebase] Non-fatal growth recalc notice for student #${studentNum}:`, e);
       }
+    }
 
+    if (trimmedOld && trimmedOld !== trimmedNew) {
       const oldSafeLbId = toTestLeaderboardId(trimmedOld);
-      const newSafeLbId = toTestLeaderboardId(trimmedNew);
-      await Promise.all([
-        setDoc(
-          doc(db, COLLECTIONS.TEST_LEADERBOARDS, newSafeLbId),
-          sanitizeForFirestore({
-            id: newSafeLbId,
-            testTitle: trimmedNew.slice(0, 128),
-            isPublished: Boolean(isPublished),
-            updatedAt: nowIso,
-          }),
-          { merge: true }
-        ),
-        setDoc(
-          doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, newSafeLbId),
-          sanitizeForFirestore({
-            id: newSafeLbId,
-            testTitle: trimmedNew.slice(0, 128),
-            isPublished: Boolean(isPublished),
-            updatedAt: nowIso,
-          }),
-          { merge: true }
-        ),
-      ]);
-
       const [oldEntries, oldGrowthEntries] = await Promise.all([
         getDocs(collection(db, COLLECTIONS.TEST_LEADERBOARDS, oldSafeLbId, 'entries')).catch(() => null),
         getDocs(collection(db, COLLECTIONS.GROWTH_LEADERBOARDS, oldSafeLbId, 'entries')).catch(() => null),
@@ -917,53 +1138,19 @@ export async function renamePeriodicTestInCloud(
         doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, oldSafeLbId),
       ];
       if (oldEntries && !oldEntries.empty) {
-        for (const d of oldEntries.docs) {
-          await setDoc(
-            doc(db, COLLECTIONS.TEST_LEADERBOARDS, newSafeLbId, 'entries', d.id),
-            d.data(),
-            { merge: true }
-          );
-          cleanupRefs.push(d.ref);
-        }
+        oldEntries.docs.forEach((d) => cleanupRefs.push(d.ref));
       }
       if (oldGrowthEntries && !oldGrowthEntries.empty) {
-        for (const d of oldGrowthEntries.docs) {
-          await setDoc(
-            doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, newSafeLbId, 'entries', d.id),
-            d.data(),
-            { merge: true }
-          );
-          cleanupRefs.push(d.ref);
-        }
+        oldGrowthEntries.docs.forEach((d) => cleanupRefs.push(d.ref));
       }
       await deleteDocRefsInBatches(cleanupRefs);
-    } else {
-      const safeLbId = toTestLeaderboardId(trimmedNew);
-      await Promise.all([
-        setDoc(
-          doc(db, COLLECTIONS.TEST_LEADERBOARDS, safeLbId),
-          sanitizeForFirestore({
-            id: safeLbId,
-            testTitle: trimmedNew.slice(0, 128),
-            isPublished: Boolean(isPublished),
-            updatedAt: nowIso,
-          }),
-          { merge: true }
-        ),
-        setDoc(
-          doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, safeLbId),
-          sanitizeForFirestore({
-            id: safeLbId,
-            testTitle: trimmedNew.slice(0, 128),
-            isPublished: Boolean(isPublished),
-            updatedAt: nowIso,
-          }),
-          { merge: true }
-        ),
-      ]);
     }
   } catch (err: any) {
-    console.error('[Firebase] Failed to rename/edit periodic test:', err?.message || err);
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
+    console.warn('[Firebase] Failed to rename/edit periodic test:', err?.message || err);
     throw new Error(`定期テストの編集エラー: ${err?.message || err}`);
   }
 }
@@ -975,15 +1162,23 @@ export async function fetchTestSubmissionCountsFromCloud(
   testTitles: string[]
 ): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
+  if (isFirestoreQuotaExceeded()) return counts;
   const unique = Array.from(new Set(testTitles.map((t) => t.trim()).filter(Boolean)));
   await Promise.all(
     unique.map(async (title) => {
+      if (isFirestoreQuotaExceeded()) {
+        counts[title] = 0;
+        return;
+      }
       try {
         const snap = await getCountFromServer(
           query(collection(db, COLLECTIONS.TEST_RECORDS), where('testTitle', '==', title))
         );
         counts[title] = snap.data().count;
-      } catch {
+      } catch (err: any) {
+        if (isQuotaExceededError(err)) {
+          markFirestoreQuotaExceeded(err);
+        }
         counts[title] = 0;
       }
     })
@@ -995,11 +1190,16 @@ export async function fetchTestSubmissionCountsFromCloud(
  * Deletes a periodic test schedule from Firebase Firestore.
  */
 export async function deletePeriodicTestFromCloud(testId: string): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docRef = doc(db, COLLECTIONS.PERIODIC_TESTS, toSafeFirestoreId(testId));
     await deleteDoc(docRef);
   } catch (err: any) {
-    console.error('[Firebase] Failed to delete periodic test schedule:', err?.message || err);
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
+    console.warn('[Firebase] Failed to delete periodic test schedule:', err?.message || err);
     throw new Error(`定期テスト日程の削除エラー: ${err?.message || err}`);
   }
 }
@@ -1008,8 +1208,9 @@ export async function deletePeriodicTestFromCloud(testId: string): Promise<void>
  * Fetches all periodic test schedules from Firebase Firestore once.
  */
 export async function fetchPeriodicTestsFromCloud(): Promise<PeriodicTestSchedule[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.PERIODIC_TESTS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.PERIODIC_TESTS), limit(50)));
     const list: PeriodicTestSchedule[] = [];
     snap.forEach((d) => {
       const item = d.data() as PeriodicTestSchedule;
@@ -1019,13 +1220,15 @@ export async function fetchPeriodicTestsFromCloud(): Promise<PeriodicTestSchedul
           id: item.id || d.id,
           date: item.date || '',
           isPublished: Boolean(item.isPublished),
+          subjectMaxScores: normalizeSubjectMaxScores(item.subjectMaxScores),
+          enabledSubjects: normalizeEnabledSubjects(item.enabledSubjects),
         });
       }
     });
     list.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
     return list;
   } catch (err: any) {
-    console.error('[Firebase] Error fetching periodic tests:', err?.message || err);
+    handleFirestoreReadIssue('Error fetching periodic tests', err);
     return [];
   }
 }
@@ -1036,10 +1239,11 @@ export async function fetchPeriodicTestsFromCloud(): Promise<PeriodicTestSchedul
 export function subscribeToPeriodicTests(
   onUpdate: (schedules: PeriodicTestSchedule[]) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.PERIODIC_TESTS);
+    const q = query(collection(db, COLLECTIONS.PERIODIC_TESTS), limit(50));
     return onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const list: PeriodicTestSchedule[] = [];
         snapshot.forEach((d) => {
@@ -1050,6 +1254,8 @@ export function subscribeToPeriodicTests(
               id: item.id || d.id,
               date: item.date || '',
               isPublished: Boolean(item.isPublished),
+              subjectMaxScores: normalizeSubjectMaxScores(item.subjectMaxScores),
+              enabledSubjects: normalizeEnabledSubjects(item.enabledSubjects),
             });
           }
         });
@@ -1057,11 +1263,11 @@ export function subscribeToPeriodicTests(
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore periodicTests subscription error:', error);
+        handleFirestoreReadIssue('periodicTests subscription', error);
       }
     );
   } catch (e: any) {
-    console.error('Failed to attach periodicTests listener:', e);
+    handleFirestoreReadIssue('Failed to attach periodicTests listener', e);
     return () => {};
   }
 }
@@ -1113,6 +1319,7 @@ export async function savePostToCloud(post: ForumPost): Promise<void> {
     console.warn(`[Firebase] Ignored saving deleted October post: ${post.id}`);
     return;
   }
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docId = toSafeFirestoreId(post.id);
     const payload = sanitizeForFirestore({
@@ -1130,8 +1337,12 @@ export async function savePostToCloud(post: ForumPost): Promise<void> {
     await setDoc(docRef, payload, { merge: true });
     console.info(`[Firebase] Saved forum post to Firestore: ${docId} (${post.title})`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to save forum post:', errorMsg);
+    console.warn('[Firebase] Failed to save forum post:', errorMsg);
     throw new Error(`掲示板のクラウド保存エラー: ${errorMsg}`);
   }
 }
@@ -1140,14 +1351,19 @@ export async function savePostToCloud(post: ForumPost): Promise<void> {
  * Deletes a class forum post from Firebase Firestore (`posts` collection).
  */
 export async function deletePostFromCloud(postId: string): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docId = toSafeFirestoreId(postId);
     const docRef = doc(db, COLLECTIONS.POSTS, docId);
     await deleteDoc(docRef);
     console.info(`[Firebase] Deleted forum post: ${docId}`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to delete forum post:', errorMsg);
+    console.warn('[Firebase] Failed to delete forum post:', errorMsg);
     throw new Error(`掲示板のクラウド削除エラー: ${errorMsg}`);
   }
 }
@@ -1156,8 +1372,9 @@ export async function deletePostFromCloud(postId: string): Promise<void> {
  * Fetches all class forum posts from Firebase Firestore once.
  */
 export async function fetchPostsFromCloud(): Promise<ForumPost[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.POSTS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.POSTS), limit(100)));
     const list: ForumPost[] = [];
     snap.forEach((d) => {
       const normalized = normalizeForumPost(d.data(), d.id);
@@ -1168,9 +1385,8 @@ export async function fetchPostsFromCloud(): Promise<ForumPost[]> {
     list.sort((a, b) => (b.createdAtMs || Date.parse(b.createdAt) || 0) - (a.createdAtMs || Date.parse(a.createdAt) || 0));
     return list;
   } catch (err: any) {
-    const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Error fetching forum posts:', errorMsg);
-    throw new Error(`掲示板のクラウド取得エラー: ${errorMsg}`);
+    handleFirestoreReadIssue('Error fetching forum posts', err);
+    return [];
   }
 }
 
@@ -1181,10 +1397,11 @@ export function subscribeToPosts(
   onUpdate: (posts: ForumPost[]) => void,
   onError?: (error: Error) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.POSTS);
+    const q = query(collection(db, COLLECTIONS.POSTS), limit(100));
     return onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const list: ForumPost[] = [];
         snapshot.forEach((d) => {
@@ -1197,17 +1414,20 @@ export function subscribeToPosts(
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore posts subscription error:', error);
+        handleFirestoreReadIssue('posts subscription', error);
         if (onError) {
-          onError(new Error(`掲示板リアルタイム同期エラー: ${error.message}`));
+          onError(
+            new Error(
+              isQuotaExceededError(error)
+                ? 'Firestoreの日次読み取り上限に達しました（ローカル・サーバー保存で継続動作中）'
+                : `掲示板リアルタイム同期エラー: ${error.message}`
+            )
+          );
         }
       }
     );
   } catch (e: any) {
-    console.error('Failed to attach posts listener:', e);
-    if (onError) {
-      onError(new Error(`掲示板Firestore接続エラー: ${e?.message || String(e)}`));
-    }
+    handleFirestoreReadIssue('Failed to attach posts listener', e);
     return () => {};
   }
 }
@@ -1244,41 +1464,18 @@ export async function syncTestRecordToAnonymousLeaderboards(
   record: TestRecord,
   growthInfo?: { rateDelta: number } | null
 ): Promise<void> {
-  if (!record?.testTitle || record.studentNumber === undefined) return;
-  const testId = toTestLeaderboardId(record.testTitle);
-  const opaqueId = toOpaqueLeaderboardEntryId(record.testTitle, record.studentNumber);
-  const maxScore = Math.max(1, getRecordMaxForLeaderboard(record));
-  const scoreRate = calcRatePercent(record.totalScore, maxScore) ?? 0;
-  const subjectCount = getRecordSubjectCount(record);
-  const averageScore = calcSubjectAverage(record.totalScore, subjectCount);
-  const nowIso = record.updatedAt || new Date().toISOString();
+  if (!record?.testTitle || record.studentNumber === undefined || isFirestoreQuotaExceeded()) return;
+  try {
+    const testId = toTestLeaderboardId(record.testTitle);
+    const opaqueId = toOpaqueLeaderboardEntryId(record.testTitle, record.studentNumber);
+    const maxScore = Math.max(1, getRecordMaxForLeaderboard(record));
+    const scoreRate = calcRatePercent(record.totalScore, maxScore) ?? 0;
+    const subjectCount = getRecordSubjectCount(record);
+    const averageScore = calcSubjectAverage(record.totalScore, subjectCount);
+    const nowIso = record.updatedAt || new Date().toISOString();
 
-  await setDoc(
-    doc(db, COLLECTIONS.TEST_LEADERBOARDS, testId),
-    sanitizeForFirestore({
-      id: testId,
-      testTitle: record.testTitle.slice(0, 128),
-      updatedAt: nowIso,
-    }),
-    { merge: true }
-  );
-
-  await setDoc(
-    doc(db, COLLECTIONS.TEST_LEADERBOARDS, testId, 'entries', opaqueId),
-    sanitizeForFirestore({
-      score: record.totalScore,
-      maxScore,
-      scoreRate,
-      subjectCount,
-      averageScore,
-      updatedAt: nowIso,
-    }),
-    { merge: true }
-  );
-
-  if (growthInfo && typeof growthInfo.rateDelta === 'number') {
     await setDoc(
-      doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId),
+      doc(db, COLLECTIONS.TEST_LEADERBOARDS, testId),
       sanitizeForFirestore({
         id: testId,
         testTitle: record.testTitle.slice(0, 128),
@@ -1288,13 +1485,40 @@ export async function syncTestRecordToAnonymousLeaderboards(
     );
 
     await setDoc(
-      doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries', opaqueId),
+      doc(db, COLLECTIONS.TEST_LEADERBOARDS, testId, 'entries', opaqueId),
       sanitizeForFirestore({
-        rateDelta: growthInfo.rateDelta,
+        score: record.totalScore,
+        maxScore,
+        scoreRate,
+        subjectCount,
+        averageScore,
         updatedAt: nowIso,
       }),
       { merge: true }
     );
+
+    if (growthInfo && typeof growthInfo.rateDelta === 'number') {
+      await setDoc(
+        doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId),
+        sanitizeForFirestore({
+          id: testId,
+          testTitle: record.testTitle.slice(0, 128),
+          updatedAt: nowIso,
+        }),
+        { merge: true }
+      );
+
+      await setDoc(
+        doc(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries', opaqueId),
+        sanitizeForFirestore({
+          rateDelta: growthInfo.rateDelta,
+          updatedAt: nowIso,
+        }),
+        { merge: true }
+      );
+    }
+  } catch (err: any) {
+    handleFirestoreReadIssue('syncTestRecordToAnonymousLeaderboards', err);
   }
 }
 
@@ -1307,6 +1531,7 @@ export async function saveTestRecordToCloud(
   record: TestRecord,
   growthInfo?: { rateDelta: number } | null
 ): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   try {
     const docId = toSafeFirestoreId(record.id);
     const payload = sanitizeForFirestore({
@@ -1319,8 +1544,12 @@ export async function saveTestRecordToCloud(
     await syncTestRecordToAnonymousLeaderboards(record, growthInfo);
     console.info(`[Firebase] Saved test record and anonymous leaderboard entry: ${docId}`);
   } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
     const errorMsg = err?.message || String(err);
-    console.error('[Firebase] Failed to save test record:', errorMsg);
+    console.warn('[Firebase] Failed to save test record:', errorMsg);
     throw new Error(`成績データのクラウド保存エラー: ${errorMsg}`);
   }
 }
@@ -1331,11 +1560,12 @@ export async function saveTestRecordToCloud(
  * are never transferred over the network.
  */
 export async function fetchMyTestRecordsFromCloud(studentNumber: number): Promise<TestRecord[]> {
-  if (!studentNumber) return [];
+  if (!studentNumber || isFirestoreQuotaExceeded()) return [];
   try {
     const q = query(
       collection(db, COLLECTIONS.TEST_RECORDS),
-      where('studentNumber', '==', studentNumber)
+      where('studentNumber', '==', studentNumber),
+      limit(50)
     );
     const snap = await getDocs(q);
     const list: TestRecord[] = [];
@@ -1350,7 +1580,7 @@ export async function fetchMyTestRecordsFromCloud(studentNumber: number): Promis
     });
     return list;
   } catch (err: any) {
-    console.error('[Firebase] Error fetching own test records:', err?.message || err);
+    handleFirestoreReadIssue('Error fetching own test records', err);
     return [];
   }
 }
@@ -1362,11 +1592,12 @@ export function subscribeToMyTestRecords(
   studentNumber: number,
   onUpdate: (records: TestRecord[]) => void
 ): () => void {
-  if (!studentNumber) return () => {};
+  if (!studentNumber || isFirestoreQuotaExceeded()) return () => {};
   try {
     const q = query(
       collection(db, COLLECTIONS.TEST_RECORDS),
-      where('studentNumber', '==', studentNumber)
+      where('studentNumber', '==', studentNumber),
+      limit(50)
     );
     return onSnapshot(
       q,
@@ -1384,11 +1615,11 @@ export function subscribeToMyTestRecords(
         onUpdate(list);
       },
       (error) => {
-        console.error('Firestore own testRecords subscription error:', error);
+        handleFirestoreReadIssue('own testRecords subscription', error);
       }
     );
   } catch (e: any) {
-    console.error('Failed to attach own testRecords listener:', e);
+    handleFirestoreReadIssue('Failed to attach own testRecords listener', e);
     return () => {};
   }
 }
@@ -1397,8 +1628,9 @@ export function subscribeToMyTestRecords(
  * Fetches available test titles from `testLeaderboards` metadata docs without downloading any scores.
  */
 export async function fetchLeaderboardTestTitles(): Promise<string[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.TEST_LEADERBOARDS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.TEST_LEADERBOARDS), limit(50)));
     const titles: string[] = [];
     snap.forEach((d) => {
       const data = d.data();
@@ -1408,7 +1640,7 @@ export async function fetchLeaderboardTestTitles(): Promise<string[]> {
     });
     return titles;
   } catch (err: any) {
-    console.warn('[Firebase] Error fetching leaderboard test titles:', err?.message || err);
+    handleFirestoreReadIssue('Error fetching leaderboard test titles', err);
     return [];
   }
 }
@@ -1421,7 +1653,7 @@ export async function fetchPublicTopLeaderboard(
   testTitle: string,
   limitCount = PUBLIC_TOP_LIMIT
 ): Promise<AnonymousRankEntry[]> {
-  if (!testTitle) return [];
+  if (!testTitle || isFirestoreQuotaExceeded()) return [];
   try {
     const testId = toTestLeaderboardId(testTitle);
     const q = query(
@@ -1461,7 +1693,7 @@ export async function fetchPublicTopLeaderboard(
     });
     return calculateAnonymousRankingsFromEntries(entries, limitCount);
   } catch (err: any) {
-    console.warn('[Firebase] Error fetching top leaderboard:', err?.message || err);
+    handleFirestoreReadIssue('Error fetching top leaderboard', err);
     return [];
   }
 }
@@ -1474,7 +1706,7 @@ export function subscribeToPublicTopLeaderboard(
   limitCount: number,
   onUpdate: (rankings: AnonymousRankEntry[]) => void
 ): () => void {
-  if (!testTitle) return () => {};
+  if (!testTitle || isFirestoreQuotaExceeded()) return () => {};
   try {
     const testId = toTestLeaderboardId(testTitle);
     const q = query(
@@ -1517,11 +1749,11 @@ export function subscribeToPublicTopLeaderboard(
         onUpdate(calculateAnonymousRankingsFromEntries(entries, limitCount));
       },
       (error) => {
-        console.warn('Firestore top leaderboard subscription warning:', error);
+        handleFirestoreReadIssue('top leaderboard subscription', error);
       }
     );
-  } catch (e) {
-    console.warn('Failed to attach top leaderboard listener:', e);
+  } catch (e: any) {
+    handleFirestoreReadIssue('Failed to attach top leaderboard listener', e);
     return () => {};
   }
 }
@@ -1533,7 +1765,7 @@ export async function fetchPublicTopGrowthLeaderboard(
   testTitle: string,
   limitCount = PUBLIC_TOP_LIMIT
 ): Promise<AnonymousGrowthEntry[]> {
-  if (!testTitle) return [];
+  if (!testTitle || isFirestoreQuotaExceeded()) return [];
   try {
     const testId = toTestLeaderboardId(testTitle);
     const q = query(
@@ -1553,7 +1785,7 @@ export async function fetchPublicTopGrowthLeaderboard(
     });
     return calculateAnonymousGrowthFromEntries(entries, limitCount);
   } catch (err: any) {
-    console.warn('[Firebase] Error fetching top growth leaderboard:', err?.message || err);
+    handleFirestoreReadIssue('Error fetching top growth leaderboard', err);
     return [];
   }
 }
@@ -1566,7 +1798,7 @@ export function subscribeToPublicTopGrowthLeaderboard(
   limitCount: number,
   onUpdate: (rankings: AnonymousGrowthEntry[]) => void
 ): () => void {
-  if (!testTitle) return () => {};
+  if (!testTitle || isFirestoreQuotaExceeded()) return () => {};
   try {
     const testId = toTestLeaderboardId(testTitle);
     const q = query(
@@ -1589,11 +1821,11 @@ export function subscribeToPublicTopGrowthLeaderboard(
         onUpdate(calculateAnonymousGrowthFromEntries(entries, limitCount));
       },
       (error) => {
-        console.warn('Firestore top growth leaderboard subscription warning:', error);
+        handleFirestoreReadIssue('top growth leaderboard subscription', error);
       }
     );
-  } catch (e) {
-    console.warn('Failed to attach top growth leaderboard listener:', e);
+  } catch (e: any) {
+    handleFirestoreReadIssue('Failed to attach top growth leaderboard listener', e);
     return () => {};
   }
 }
@@ -1611,7 +1843,7 @@ export async function fetchMyServerRankStanding(
   myRank: number | null;
   growthRank: number | null;
 }> {
-  if (!testTitle) {
+  if (!testTitle || isFirestoreQuotaExceeded()) {
     return { totalParticipants: 0, myRank: null, growthRank: null };
   }
   try {
@@ -1639,7 +1871,7 @@ export async function fetchMyServerRankStanding(
 
     return { totalParticipants, myRank, growthRank };
   } catch (err: any) {
-    console.warn('[Firebase] Error counting server rank standing:', err?.message || err);
+    handleFirestoreReadIssue('Error counting server rank standing', err);
     return { totalParticipants: 0, myRank: null, growthRank: null };
   }
 }
@@ -1656,8 +1888,9 @@ async function deleteDocRefsInBatches(refs: any[]): Promise<void> {
  * Fetches all deleted periodic test titles (tombstones) from Firestore.
  */
 export async function fetchDeletedTestTitlesFromCloud(): Promise<string[]> {
+  if (isFirestoreQuotaExceeded()) return [];
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.DELETED_TESTS));
+    const snap = await getDocs(query(collection(db, COLLECTIONS.DELETED_TESTS), limit(50)));
     const titles: string[] = [];
     snap.forEach((d) => {
       const data = d.data();
@@ -1667,7 +1900,7 @@ export async function fetchDeletedTestTitlesFromCloud(): Promise<string[]> {
     });
     return titles;
   } catch (err: any) {
-    console.warn('[Firebase] Error fetching deleted test titles:', err?.message || err);
+    handleFirestoreReadIssue('Error fetching deleted test titles', err);
     return [];
   }
 }
@@ -1678,10 +1911,11 @@ export async function fetchDeletedTestTitlesFromCloud(): Promise<string[]> {
 export function subscribeToDeletedTestTitles(
   onUpdate: (titles: string[]) => void
 ): () => void {
+  if (isFirestoreQuotaExceeded()) return () => {};
   try {
-    const colRef = collection(db, COLLECTIONS.DELETED_TESTS);
+    const q = query(collection(db, COLLECTIONS.DELETED_TESTS), limit(50));
     return onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const titles: string[] = [];
         snapshot.forEach((d) => {
@@ -1693,11 +1927,11 @@ export function subscribeToDeletedTestTitles(
         onUpdate(titles);
       },
       (error) => {
-        console.warn('Firestore deletedTests subscription warning:', error);
+        handleFirestoreReadIssue('deletedTests subscription', error);
       }
     );
-  } catch (e) {
-    console.warn('Failed to attach deletedTests listener:', e);
+  } catch (e: any) {
+    handleFirestoreReadIssue('Failed to attach deletedTests listener', e);
     return () => {};
   }
 }
@@ -1707,12 +1941,12 @@ export function subscribeToDeletedTestTitles(
  */
 export async function clearDeletedTestTombstone(testTitle: string): Promise<void> {
   const trimmed = (testTitle || '').trim();
-  if (!trimmed) return;
+  if (!trimmed || isFirestoreQuotaExceeded()) return;
   try {
     const safeId = toTestLeaderboardId(trimmed);
     await deleteDoc(doc(db, COLLECTIONS.DELETED_TESTS, safeId));
   } catch (err: any) {
-    console.warn('[Firebase] Failed to clear deleted test tombstone:', err?.message || err);
+    handleFirestoreReadIssue('Failed to clear deleted test tombstone', err);
   }
 }
 
@@ -1728,6 +1962,7 @@ export async function cascadeDeleteTestFromCloud(
   testTitle: string,
   testId?: string
 ): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
   const trimmedTitle = (testTitle || '').trim();
   const safeId = trimmedTitle ? toTestLeaderboardId(trimmedTitle) : '';
 
@@ -1781,7 +2016,11 @@ export async function cascadeDeleteTestFromCloud(
     }
     console.info(`[Firebase] Cascade deleted test "${trimmedTitle || testId}" (${refsToDelete.length} docs)`);
   } catch (err: any) {
-    console.error('[Firebase] Cascade delete test error:', err?.message || err);
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded(err);
+      return;
+    }
+    console.warn('[Firebase] Cascade delete test error:', err?.message || err);
     throw new Error(`テストおよび関連成績データの削除エラー: ${err?.message || err}`);
   }
 }

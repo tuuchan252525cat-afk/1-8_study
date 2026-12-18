@@ -90,13 +90,15 @@
     },
     "PeriodicTestSchedule": {
       "title": "PeriodicTestSchedule",
-      "description": "Registered periodic test names and exam dates",
+      "description": "Registered periodic test names, exam dates, and per-subject official max scores",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string", "maxLength": 128 },
         "date": { "type": "string", "maxLength": 32 },
         "isPublished": { "type": "boolean" },
+        "subjectMaxScores": { "type": "object" },
+        "enabledSubjects": { "type": "array" },
         "createdAt": { "type": "string", "maxLength": 32 }
       },
       "required": ["id", "title", "date"]

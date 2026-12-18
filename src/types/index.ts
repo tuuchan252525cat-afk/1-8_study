@@ -27,6 +27,8 @@ export interface AdminTestSummary {
   date: string;
   isPublished: boolean;
   submittedCount: number;
+  subjectMaxScores?: Record<string, number>;
+  enabledSubjects?: string[];
   createdAt?: string;
   hasSchedule?: boolean;
 }
@@ -187,6 +189,8 @@ export interface PeriodicTestSchedule {
   title: string;
   date: string; // YYYY-MM-DD
   isPublished?: boolean;
+  subjectMaxScores?: Record<string, number>;
+  enabledSubjects?: string[];
   createdAt?: string;
 }
 

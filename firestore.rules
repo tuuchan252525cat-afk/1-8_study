@@ -68,11 +68,12 @@ service cloud.firestore {
       }
     }
 
-    // Periodic test schedules for countdown and publication control
+    // Periodic test schedules for countdown, publication control, and official subject max scores
     match /periodicTests/{testId} {
       allow read: if true;
       allow create, update: if isValidId(testId)
-        && (!request.resource.data.keys().hasAny(['isPublished']) || request.resource.data.isPublished is bool);
+        && (!request.resource.data.keys().hasAny(['isPublished']) || request.resource.data.isPublished is bool)
+        && (!request.resource.data.keys().hasAny(['subjectMaxScores']) || request.resource.data.subjectMaxScores is map);
       allow delete: if isValidId(testId);
     }
 

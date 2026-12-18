@@ -361,8 +361,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const savedNum = await getPersistentItem<number>(STORAGE_KEYS.CURRENT_STUDENT_NUM, 1);
         const savedPasses = await getPersistentItem<Record<number, string>>(STORAGE_KEYS.PASSWORDS, {});
         const savedLoggedIn = await getPersistentItem<boolean>('classhub_is_logged_in', false);
-        setPersistentItem('classhub_admin_token', null);
-        setPersistentItem('classhub_admin_session', null);
+        const sessionAdminToken =
+          typeof window !== 'undefined'
+            ? window.sessionStorage.getItem('classhub_admin_token')
+            : null;
+        const storedAdminToken =
+          sessionAdminToken ||
+          (await getPersistentItem<string | null>('classhub_admin_token', null));
 
         // A. Load from client storage (IndexedDB / localStorage)
         const localRecords = await getPersistentItem<TestRecord[]>(STORAGE_KEYS.TEST_RECORDS, INITIAL_TEST_RECORDS);
@@ -544,13 +549,46 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ? localActiveTest
             : mergedPeriodicTests[0]?.title || mergedRecords[0]?.testTitle || '';
 
+        let restoredAdminToken: string | null = null;
+        if (storedAdminToken) {
+          if (isStaticDeployment()) {
+            if (storedAdminToken === '__static_admin__') {
+              restoredAdminToken = storedAdminToken;
+            }
+          } else if (storedAdminToken !== '__static_admin__') {
+            try {
+              const verifyRes = await fetch('/api/admin/verify', {
+                headers: { Authorization: `Bearer ${storedAdminToken}` },
+              });
+              if (verifyRes.ok) {
+                restoredAdminToken = storedAdminToken;
+              }
+            } catch {
+              // ignore network errors during startup verification
+            }
+          }
+        }
+
+        if (!restoredAdminToken && typeof window !== 'undefined') {
+          window.sessionStorage.removeItem('classhub_admin_token');
+          setPersistentItem('classhub_admin_token', null);
+          setPersistentItem('classhub_admin_session', null);
+        }
+
         if (isMounted) {
           setStudents(mergedStudents);
-          setCurrentStudentNum(savedNum === 999 ? 1 : savedNum);
+          if (restoredAdminToken) {
+            setCurrentStudentNum(999);
+            setAdminToken(restoredAdminToken);
+            setAdminSession({ nickname: 'クラス管理者' });
+            setIsLoggedIn(true);
+          } else {
+            setCurrentStudentNum(savedNum === 999 ? 1 : savedNum);
+            setAdminToken(null);
+            setAdminSession(null);
+            setIsLoggedIn(savedNum === 999 ? false : savedLoggedIn);
+          }
           setPasswords(mergedPasses);
-          setAdminToken(null);
-          setAdminSession(null);
-          setIsLoggedIn(savedNum === 999 ? false : savedLoggedIn);
           setDeletedTestTitles(mergedDeletedTitles);
           setPersistentItem(STORAGE_KEYS.DELETED_TEST_TITLES, mergedDeletedTitles);
           setTestRecords(mergedRecords);
@@ -903,6 +941,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   useEffect(() => {
     if (!isHydratedRef.current) return;
+    if (currentStudentNum === 999 || Boolean(adminSession)) return;
     const ownOnly = testRecords.filter(
       (r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim())
     );
@@ -914,7 +953,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         body: JSON.stringify({ studentNumber: currentStudentNum, testRecords: ownOnly }),
       }).catch(() => {});
     }
-  }, [testRecords, currentStudentNum]);
+  }, [testRecords, currentStudentNum, adminSession]);
 
   useEffect(() => {
     if (!isHydratedRef.current) return;
@@ -1073,6 +1112,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return { success: false, error: 'パスワードが正しくありません。（初期パスワード: 0000）' };
     }
 
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem('classhub_admin_token');
+    }
+    setPersistentItem('classhub_admin_token', null);
+    setPersistentItem('classhub_admin_session', null);
     setAdminToken(null);
     setAdminSession(null);
     setCurrentStudentNum(attendanceNumber);
@@ -1087,8 +1131,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     try {
       const res = await fetch('/api/admin/status');
       if (res.ok) {
-        const data = await res.json();
-        return { configured: Boolean(data?.configured) };
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = await res.json();
+          return { configured: Boolean(data?.configured) };
+        }
       }
     } catch {
       // ignore
@@ -1097,11 +1144,31 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   const applyAdminSession = (token: string, nickname = 'クラス管理者') => {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('classhub_admin_token', token);
+    }
+    setPersistentItem('classhub_admin_token', token);
+    setPersistentItem('classhub_admin_session', { nickname });
     setAdminToken(token);
     setAdminSession({ nickname });
     setCurrentStudentNum(999);
     setIsLoggedIn(true);
-    setCurrentTab('admin');
+    if (currentTab !== 'edit' && currentTab !== 'admin') {
+      setCurrentTab('admin');
+    }
+  };
+
+  const verifyStaticAdminPassword = async (password: string): Promise<boolean> => {
+    const expectedHash = '61324e7a41a0b400a35fce078959ec44c5a800f25aa5495be1ed776517e31a59';
+    if (typeof window !== 'undefined' && window.crypto?.subtle) {
+      const encoded = new TextEncoder().encode(password);
+      const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+      const hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return hex === expectedHash;
+    }
+    return false;
   };
 
   const loginAdmin = async (
@@ -1113,7 +1180,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     if (isStaticDeployment()) {
-      return { success: false, error: '管理者認証サーバーに接続できません。' };
+      const ok = await verifyStaticAdminPassword(trimmedPass);
+      if (!ok) {
+        return { success: false, error: '管理者パスワードが正しくありません。' };
+      }
+      applyAdminSession('__static_admin__', 'クラス管理者');
+      return { success: true };
     }
 
     try {
@@ -1122,6 +1194,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: trimmedPass }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.status === 404 || !contentType.includes('application/json')) {
+        // Fallback when served without Express backend
+        const ok = await verifyStaticAdminPassword(trimmedPass);
+        if (!ok) {
+          return { success: false, error: '管理者パスワードが正しくありません。' };
+        }
+        applyAdminSession('__static_admin__', 'クラス管理者');
+        return { success: true };
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.token) {
         return { success: false, error: data?.error || '管理者パスワードが正しくありません。' };
@@ -1159,6 +1241,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   const logout = () => {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem('classhub_admin_token');
+    }
+    setPersistentItem('classhub_admin_token', null);
+    setPersistentItem('classhub_admin_session', null);
     setIsLoggedIn(false);
     setAdminToken(null);
     setAdminSession(null);

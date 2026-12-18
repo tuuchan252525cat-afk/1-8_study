@@ -7,7 +7,7 @@ export default defineConfig(() => {
   // Support GitHub Pages base path when building via GitHub Actions or relative path
   const base = process.env.GITHUB_REPOSITORY
     ? `/${process.env.GITHUB_REPOSITORY.split('/')[1]}/`
-    : './';
+    : '/';
 
   return {
     base,

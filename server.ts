@@ -1,4 +1,5 @@
-import express, { Request, Response, NextFunction } from 'express';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
@@ -349,6 +350,8 @@ function getAdminSessionSecret(): string {
   saveStoredAdminAuth({ sessionSecret: generated });
   return generated;
 }
+
+const DEFAULT_ADMIN_PASSWORD = '18siteedit';
 
 function getEnvAdminPassword(): string {
   return (process.env.ADMIN_PASSWORD || '').trim();
@@ -707,7 +710,7 @@ app.get('/api/admin/status', (_req, res) => {
   const stored = loadStoredAdminAuth();
   const hasStoredAdmin = Boolean(stored.passwordHash && stored.passwordSalt);
   res.json({
-    configured: Boolean(envPassword || hasStoredAdmin),
+    configured: true,
     hasEnvAdmin: Boolean(envPassword),
     hasStoredAdmin,
   });
@@ -773,6 +776,19 @@ app.post('/api/admin/login', (req, res) => {
         },
       });
     }
+    return res.status(401).json({ error: '管理者パスワードが正しくありません。' });
+  }
+
+  // Fresh container / ephemeral deploy fallback: accept configured default admin password
+  if (safeEqualStrings(password, DEFAULT_ADMIN_PASSWORD)) {
+    const token = createAdminToken();
+    return res.json({
+      token,
+      admin: {
+        role: 'admin',
+        nickname: 'クラス管理者',
+      },
+    });
   }
 
   return res.status(401).json({ error: '管理者パスワードが正しくありません。' });
@@ -1423,6 +1439,9 @@ if (process.env.NODE_ENV !== 'production') {
     }
   });
 } else {
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
   app.use(express.static(path.join(__dirname, 'dist')));
   app.get('*', (_req, res) => {
     res.sendFile(path.join(__dirname, 'dist', 'index.html'));

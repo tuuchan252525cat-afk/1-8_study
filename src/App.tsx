@@ -9,14 +9,15 @@ import { ForumView } from './components/ForumView';
 import { MyPageView } from './components/MyPageView';
 import { EditManagementView } from './components/EditManagementView';
 import { AdminDashboardView } from './components/AdminDashboardView';
+import { AdminAccessGate } from './components/AdminAccessGate';
 import { PeriodicPredictedQuestionsView } from './components/PeriodicPredictedQuestionsView';
 import { TestCompareView } from './components/TestCompareView';
 import { LoginView } from './components/LoginView';
 import { ReturnToHomeButton } from './components/SubViewHeader';
-import { ShieldCheck, AlertCircle, RefreshCw } from 'lucide-react';
+import { AlertCircle, RefreshCw } from 'lucide-react';
 
 const AppContent: React.FC = () => {
-  const { currentTab, isLoggedIn, isAdmin, setCurrentTab, cloudSyncError, cloudSyncStatus, retryCloudSync } = useApp();
+  const { currentTab, isLoggedIn, isAdmin, cloudSyncError, cloudSyncStatus, retryCloudSync } = useApp();
 
   return (
     <div className="min-h-screen bg-[#c2c3c3] text-slate-800 flex flex-col font-sans">
@@ -108,22 +109,7 @@ const AppContent: React.FC = () => {
                 {isAdmin ? (
                   <AdminDashboardView />
                 ) : (
-                  <div className="bg-white rounded-3xl p-8 border border-stone-200/90 shadow-xs text-center space-y-4">
-                    <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center mx-auto">
-                      <ShieldCheck className="w-6 h-6" />
-                    </div>
-                    <h2 className="text-lg font-black text-slate-900">管理者専用ページです</h2>
-                    <p className="text-xs font-semibold text-stone-500">
-                      このページにアクセスするには管理者アカウントでログインしてください。
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setCurrentTab('portal')}
-                      className="px-5 py-2.5 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black cursor-pointer"
-                    >
-                      ポータルに戻る
-                    </button>
-                  </div>
+                  <AdminAccessGate targetLabel="管理者ダッシュボード (/admin)" />
                 )}
                 <ReturnToHomeButton />
               </>
@@ -134,22 +120,7 @@ const AppContent: React.FC = () => {
                 {isAdmin ? (
                   <EditManagementView />
                 ) : (
-                  <div className="bg-white rounded-3xl p-8 border border-stone-200/90 shadow-xs text-center space-y-4">
-                    <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center mx-auto">
-                      <ShieldCheck className="w-6 h-6" />
-                    </div>
-                    <h2 className="text-lg font-black text-slate-900">管理者専用ページです</h2>
-                    <p className="text-xs font-semibold text-stone-500">
-                      問題・テスト編集機能は管理者のみ利用できます。
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setCurrentTab('portal')}
-                      className="px-5 py-2.5 rounded-2xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs font-black cursor-pointer"
-                    >
-                      ポータルに戻る
-                    </button>
-                  </div>
+                  <AdminAccessGate targetLabel="問題・テスト編集 (/edit)" />
                 )}
                 <ReturnToHomeButton />
               </>

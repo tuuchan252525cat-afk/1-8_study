@@ -11,9 +11,11 @@ import {
 } from 'lucide-react';
 
 export const LoginView: React.FC = () => {
-  const { login, loginAdmin, setupAdmin, fetchAdminStatus } = useApp();
+  const { login, loginAdmin, setupAdmin, fetchAdminStatus, currentTab } = useApp();
 
-  const [loginMode, setLoginMode] = useState<'student' | 'admin'>('student');
+  const [loginMode, setLoginMode] = useState<'student' | 'admin'>(() =>
+    currentTab === 'admin' || currentTab === 'edit' ? 'admin' : 'student'
+  );
   const [studentNum, setStudentNum] = useState<number>(1);
   const [password, setPassword] = useState<string>('');
 
@@ -24,6 +26,13 @@ export const LoginView: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   const [errorMessage, setErrorMessage] = useState<string>('');
+
+  useEffect(() => {
+    if (currentTab === 'admin' || currentTab === 'edit') {
+      setLoginMode('admin');
+      setErrorMessage('');
+    }
+  }, [currentTab]);
 
   useEffect(() => {
     if (loginMode !== 'admin') return;

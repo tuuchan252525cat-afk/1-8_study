@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { AdminTestSummary } from '../types';
 import { PUBLIC_TOP_LIMIT } from '../utils/privacyRankings';
@@ -107,12 +107,6 @@ export const AdminDashboardView: React.FC = () => {
 
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  useEffect(() => {
-    if (isAdmin) {
-      refreshAdminTests().catch(() => {});
-    }
-  }, [isAdmin, refreshAdminTests]);
-
   const showNotice = (text: string, type: 'success' | 'error' = 'success') => {
     setNotice({ type, text });
     setTimeout(() => {
@@ -146,7 +140,7 @@ export const AdminDashboardView: React.FC = () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
     try {
-      await refreshAdminTests();
+      await refreshAdminTests(true);
       showNotice('提出件数と公開ステータスを最新に更新しました。', 'success');
     } catch {
       showNotice('最新データの取得に失敗しました。', 'error');

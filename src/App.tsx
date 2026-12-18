@@ -12,10 +12,10 @@ import { AdminDashboardView } from './components/AdminDashboardView';
 import { PeriodicPredictedQuestionsView } from './components/PeriodicPredictedQuestionsView';
 import { LoginView } from './components/LoginView';
 import { ReturnToHomeButton } from './components/SubViewHeader';
-import { ShieldCheck } from 'lucide-react';
+import { ShieldCheck, AlertCircle, RefreshCw } from 'lucide-react';
 
 const AppContent: React.FC = () => {
-  const { currentTab, isLoggedIn, isAdmin, setCurrentTab } = useApp();
+  const { currentTab, isLoggedIn, isAdmin, setCurrentTab, cloudSyncError, cloudSyncStatus, retryCloudSync } = useApp();
 
   return (
     <div className="min-h-screen bg-[#c2c3c3] text-slate-800 flex flex-col font-sans">
@@ -28,6 +28,27 @@ const AppContent: React.FC = () => {
           <LoginView />
         ) : (
           <>
+            {cloudSyncError && (
+              <div
+                role="status"
+                className="mb-5 p-3.5 sm:px-5 bg-amber-50 border border-amber-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-950 shadow-2xs"
+              >
+                <div className="flex items-start sm:items-center gap-2 font-bold">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+                  <span>{cloudSyncError}（キャッシュ済みデータを表示中）</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => retryCloudSync()}
+                  disabled={cloudSyncStatus === 'syncing'}
+                  className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 self-end sm:self-auto"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${cloudSyncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                  <span>更新</span>
+                </button>
+              </div>
+            )}
+
             {/* Main Portal View */}
             {currentTab === 'portal' && <PortalHomeView />}
 

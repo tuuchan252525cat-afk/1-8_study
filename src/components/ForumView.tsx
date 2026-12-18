@@ -26,7 +26,6 @@ export const ForumView: React.FC = () => {
     allSubjects,
     students,
     currentStudentNum,
-    cloudSyncError,
     retryCloudSync,
   } = useApp();
 
@@ -114,24 +113,6 @@ export const ForumView: React.FC = () => {
     <div className="space-y-6">
       {/* Header and Tag Filters */}
       <div className="bg-white rounded-3xl p-5 sm:p-7 border border-stone-200/90 shadow-xs space-y-4">
-        {cloudSyncError && (
-          <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-rose-900">
-            <div className="flex items-start sm:items-center gap-2 font-bold">
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5 sm:mt-0" />
-              <span>{cloudSyncError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={handleManualSync}
-              disabled={isRetryingSync}
-              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 self-end sm:self-auto"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRetryingSync ? 'animate-spin' : ''}`} />
-              <span>再同期</span>
-            </button>
-          </div>
-        )}
-
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-stone-100">
           <div>
             <div className="text-[10px] font-black text-[#1c603a] uppercase tracking-wider mb-0.5">
@@ -145,11 +126,11 @@ export const ForumView: React.FC = () => {
               type="button"
               onClick={handleManualSync}
               disabled={isRetryingSync}
-              className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200"
-              title="クラウドから最新の投稿を再取得"
+              className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200 disabled:opacity-60"
+              title="クラウドから最新の投稿を取得"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRetryingSync ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">再同期</span>
+              <span>更新</span>
             </button>
             <button
               type="button"

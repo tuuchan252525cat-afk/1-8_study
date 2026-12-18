@@ -2,6 +2,9 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   collection,
   doc,
   getDocFromServer,
@@ -18,6 +21,24 @@ import {
   Firestore,
 } from 'firebase/firestore';
 import firebaseAppletConfig from '../../firebase-applet-config.json';
+import {
+  QUOTA_LIMIT_MESSAGE,
+  FIRESTORE_CACHE_TTL_MS,
+  FIRESTORE_STUDENTS_CACHE_TTL_MS,
+  QUOTA_COOLDOWN_MS,
+  FIRESTORE_CACHE_KEYS,
+  getCachedEntry,
+  getStaleCachedData,
+  setCachedEntry,
+  invalidateCacheKey,
+  invalidateCachePrefix,
+  readQuotaCooldownUntil,
+  writeQuotaCooldownUntil,
+  hasSessionCheckedConnection,
+  markSessionCheckedConnection,
+} from './firestoreCache';
+
+export { QUOTA_LIMIT_MESSAGE };
 import { FIRESTORE_CHUNK_SIZE, splitStringIntoChunks } from './fileProcessing';
 import {
   PUBLIC_TOP_LIMIT,
@@ -60,12 +81,25 @@ export const FIREBASE_CONFIG = {
 // 1. Initialize Firebase App (Singleton)
 const app = !getApps().length ? initializeApp(FIREBASE_CONFIG) : getApp();
 
-// CRITICAL: Must pass firestoreDatabaseId as required by AI Studio Firestore Enterprise setup
-export const db: Firestore = getFirestore(app, FIREBASE_CONFIG.firestoreDatabaseId);
+// Enable Firestore IndexedDB offline cache (cache-first reads across reloads/tabs)
+let dbInstance: Firestore;
+try {
+  dbInstance = initializeFirestore(
+    app,
+    {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    },
+    FIREBASE_CONFIG.firestoreDatabaseId
+  );
+} catch {
+  dbInstance = getFirestore(app, FIREBASE_CONFIG.firestoreDatabaseId);
+}
+export const db: Firestore = dbInstance;
 export const auth = getAuth(app);
 
-const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
-let firestoreQuotaExceededUntil = 0;
+let firestoreQuotaExceededUntil = readQuotaCooldownUntil();
 let hasLoggedQuotaWarning = false;
 
 export function isQuotaExceededError(err: unknown): boolean {
@@ -87,21 +121,25 @@ export function isQuotaExceededError(err: unknown): boolean {
 }
 
 export function isFirestoreQuotaExceeded(): boolean {
-  if (firestoreQuotaExceededUntil === 0) return false;
-  if (Date.now() > firestoreQuotaExceededUntil) {
+  const effectiveUntil = Math.max(firestoreQuotaExceededUntil, readQuotaCooldownUntil());
+  if (effectiveUntil === 0) return false;
+  if (Date.now() > effectiveUntil) {
     firestoreQuotaExceededUntil = 0;
+    writeQuotaCooldownUntil(0);
     hasLoggedQuotaWarning = false;
     return false;
   }
+  firestoreQuotaExceededUntil = effectiveUntil;
   return true;
 }
 
 export function markFirestoreQuotaExceeded(err?: unknown): void {
   firestoreQuotaExceededUntil = Date.now() + QUOTA_COOLDOWN_MS;
+  writeQuotaCooldownUntil(firestoreQuotaExceededUntil);
   if (!hasLoggedQuotaWarning) {
     hasLoggedQuotaWarning = true;
     console.warn(
-      '[Firebase] Firestore daily quota limit reached; pausing cloud sync and using local/server storage.',
+      '[Firebase] Firestore daily quota limit reached; serving cached data.',
       err instanceof Error ? err.message : err || ''
     );
   }
@@ -109,6 +147,7 @@ export function markFirestoreQuotaExceeded(err?: unknown): void {
 
 export function resetFirestoreQuotaFlag(): void {
   firestoreQuotaExceededUntil = 0;
+  writeQuotaCooldownUntil(0);
   hasLoggedQuotaWarning = false;
 }
 
@@ -120,9 +159,10 @@ function handleFirestoreReadIssue(context: string, err: unknown): void {
   console.warn(`[Firebase] ${context}:`, err instanceof Error ? err.message : String(err));
 }
 
-// Validate initial Firestore server connectivity on boot
+// Validate initial Firestore server connectivity once per browser session (avoids burning reads on reload)
 async function validateFirestoreConnection() {
-  if (isFirestoreQuotaExceeded()) return;
+  if (isFirestoreQuotaExceeded() || hasSessionCheckedConnection()) return;
+  markSessionCheckedConnection();
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -348,6 +388,7 @@ export async function saveMaterialToCloud(material: StudyMaterial): Promise<void
   if (isFirestoreQuotaExceeded()) return;
   try {
     await saveDocumentWithChunking(COLLECTIONS.MATERIALS, material);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.MATERIALS);
     console.info(`[Firebase] Successfully saved material to Firestore: ${material.id} (${material.title})`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -370,6 +411,7 @@ export async function deleteMaterialFromCloud(materialId: string): Promise<void>
     await deleteAllChunksForDoc(COLLECTIONS.MATERIALS, docId);
     await deleteDoc(doc(db, COLLECTIONS.MATERIALS, docId));
     reassembledChunkCache.delete(`${COLLECTIONS.MATERIALS}:${docId}`);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.MATERIALS);
     console.info(`[Firebase] Deleted material from Firestore: ${materialId}`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -383,11 +425,16 @@ export async function deleteMaterialFromCloud(materialId: string): Promise<void>
 }
 
 /**
- * Fetches all study materials from Firebase Firestore once.
- * No user-specific filter or where clause is applied, ensuring all users & devices see all shared materials.
+ * Fetches all study materials from Firebase Firestore once (with TTL local cache).
  */
-export async function fetchMaterialsFromCloud(): Promise<StudyMaterial[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchMaterialsFromCloud(forceRefresh = false): Promise<StudyMaterial[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<StudyMaterial[]>(FIRESTORE_CACHE_KEYS.MATERIALS, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<StudyMaterial[]>(FIRESTORE_CACHE_KEYS.MATERIALS) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.MATERIALS), limit(100)));
     const list: StudyMaterial[] = [];
@@ -398,10 +445,11 @@ export async function fetchMaterialsFromCloud(): Promise<StudyMaterial[]> {
       }
     });
     list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    setCachedEntry(FIRESTORE_CACHE_KEYS.MATERIALS, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching materials from cloud', err);
-    return [];
+    return getStaleCachedData<StudyMaterial[]>(FIRESTORE_CACHE_KEYS.MATERIALS) || [];
   }
 }
 
@@ -466,6 +514,7 @@ export async function saveStudentToCloud(studentData: Partial<Student> & { atten
     });
     const docRef = doc(db, COLLECTIONS.STUDENTS, String(studentData.attendanceNumber));
     await setDoc(docRef, payload, { merge: true });
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.STUDENTS);
     console.info(`[Firebase] Saved account #${studentData.attendanceNumber} to cloud:`, studentData.nickname);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -479,10 +528,19 @@ export async function saveStudentToCloud(studentData: Partial<Student> & { atten
 }
 
 /**
- * Fetches all student & teacher account profiles from Firebase Firestore once.
+ * Fetches all student & teacher account profiles from Firebase Firestore once (with 15-min TTL local cache).
  */
-export async function fetchStudentsFromCloud(): Promise<Partial<Student>[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchStudentsFromCloud(forceRefresh = false): Promise<Partial<Student>[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<Partial<Student>[]>(
+      FIRESTORE_CACHE_KEYS.STUDENTS,
+      FIRESTORE_STUDENTS_CACHE_TTL_MS
+    );
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<Partial<Student>[]>(FIRESTORE_CACHE_KEYS.STUDENTS) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.STUDENTS), limit(60)));
     const list: Partial<Student>[] = [];
@@ -499,10 +557,11 @@ export async function fetchStudentsFromCloud(): Promise<Partial<Student>[]> {
         });
       }
     });
+    setCachedEntry(FIRESTORE_CACHE_KEYS.STUDENTS, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching students from cloud', err);
-    return [];
+    return getStaleCachedData<Partial<Student>[]>(FIRESTORE_CACHE_KEYS.STUDENTS) || [];
   }
 }
 
@@ -556,6 +615,7 @@ export async function saveStudentPredictionToCloud(prediction: StudentPrediction
   if (isFirestoreQuotaExceeded()) return;
   try {
     await saveDocumentWithChunking(COLLECTIONS.STUDENT_PREDICTIONS, prediction);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.STUDENT_PREDICTIONS);
     console.info(`[Firebase] Saved student prediction to Firestore: ${prediction.id} (${prediction.title})`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -578,6 +638,7 @@ export async function deleteStudentPredictionFromCloud(predictionId: string): Pr
     await deleteAllChunksForDoc(COLLECTIONS.STUDENT_PREDICTIONS, docId);
     await deleteDoc(doc(db, COLLECTIONS.STUDENT_PREDICTIONS, docId));
     reassembledChunkCache.delete(`${COLLECTIONS.STUDENT_PREDICTIONS}:${docId}`);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.STUDENT_PREDICTIONS);
     console.info(`[Firebase] Deleted student prediction from Firestore: ${predictionId}`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -591,10 +652,19 @@ export async function deleteStudentPredictionFromCloud(predictionId: string): Pr
 }
 
 /**
- * Fetches all student predictions from Firebase Firestore.
+ * Fetches all student predictions from Firebase Firestore (with TTL local cache).
  */
-export async function fetchStudentPredictionsFromCloud(): Promise<StudentPrediction[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchStudentPredictionsFromCloud(forceRefresh = false): Promise<StudentPrediction[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<StudentPrediction[]>(
+      FIRESTORE_CACHE_KEYS.STUDENT_PREDICTIONS,
+      FIRESTORE_CACHE_TTL_MS
+    );
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<StudentPrediction[]>(FIRESTORE_CACHE_KEYS.STUDENT_PREDICTIONS) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.STUDENT_PREDICTIONS), limit(100)));
     const list: StudentPrediction[] = [];
@@ -605,10 +675,11 @@ export async function fetchStudentPredictionsFromCloud(): Promise<StudentPredict
       }
     });
     list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    setCachedEntry(FIRESTORE_CACHE_KEYS.STUDENT_PREDICTIONS, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching student predictions from cloud', err);
-    return [];
+    return getStaleCachedData<StudentPrediction[]>(FIRESTORE_CACHE_KEYS.STUDENT_PREDICTIONS) || [];
   }
 }
 
@@ -661,6 +732,7 @@ export async function saveQuizToCloud(quiz: WeeklyQuiz): Promise<void> {
     });
     const docRef = doc(db, COLLECTIONS.QUIZZES, quiz.id);
     await setDoc(docRef, payload, { merge: true });
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.QUIZZES);
     console.info(`[Firebase] Saved quiz to Firestore: ${quiz.id} (${quiz.title})`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -681,6 +753,7 @@ export async function deleteQuizFromCloud(quizId: string): Promise<void> {
   try {
     const docRef = doc(db, COLLECTIONS.QUIZZES, quizId);
     await deleteDoc(docRef);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.QUIZZES);
     console.info(`[Firebase] Deleted quiz from Firestore: ${quizId}`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -694,10 +767,16 @@ export async function deleteQuizFromCloud(quizId: string): Promise<void> {
 }
 
 /**
- * Fetches all WeeklyQuizzes from Firebase Firestore once.
+ * Fetches all WeeklyQuizzes from Firebase Firestore once (with TTL local cache).
  */
-export async function fetchQuizzesFromCloud(): Promise<WeeklyQuiz[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchQuizzesFromCloud(forceRefresh = false): Promise<WeeklyQuiz[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<WeeklyQuiz[]>(FIRESTORE_CACHE_KEYS.QUIZZES, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<WeeklyQuiz[]>(FIRESTORE_CACHE_KEYS.QUIZZES) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.QUIZZES), limit(100)));
     const list: WeeklyQuiz[] = [];
@@ -707,10 +786,11 @@ export async function fetchQuizzesFromCloud(): Promise<WeeklyQuiz[]> {
         list.push(item);
       }
     });
+    setCachedEntry(FIRESTORE_CACHE_KEYS.QUIZZES, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching quizzes from cloud', err);
-    return [];
+    return getStaleCachedData<WeeklyQuiz[]>(FIRESTORE_CACHE_KEYS.QUIZZES) || [];
   }
 }
 
@@ -771,16 +851,26 @@ export async function saveQuizSubmissionToCloud(submission: QuizResult): Promise
     });
     const docRef = doc(db, COLLECTIONS.QUIZ_SUBMISSIONS, docId);
     await setDoc(docRef, payload, { merge: true });
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.QUIZ_SUBMISSIONS);
   } catch (err: any) {
     handleFirestoreReadIssue('Failed to save quiz submission', err);
   }
 }
 
 /**
- * Fetches all quiz submissions from Firebase Firestore once.
+ * Fetches all quiz submissions from Firebase Firestore once (with TTL local cache).
  */
-export async function fetchQuizSubmissionsFromCloud(): Promise<QuizResult[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchQuizSubmissionsFromCloud(forceRefresh = false): Promise<QuizResult[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<QuizResult[]>(
+      FIRESTORE_CACHE_KEYS.QUIZ_SUBMISSIONS,
+      FIRESTORE_CACHE_TTL_MS
+    );
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<QuizResult[]>(FIRESTORE_CACHE_KEYS.QUIZ_SUBMISSIONS) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.QUIZ_SUBMISSIONS), limit(200)));
     const list: QuizResult[] = [];
@@ -793,10 +883,11 @@ export async function fetchQuizSubmissionsFromCloud(): Promise<QuizResult[]> {
         });
       }
     });
+    setCachedEntry(FIRESTORE_CACHE_KEYS.QUIZ_SUBMISSIONS, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching quiz submissions', err);
-    return [];
+    return getStaleCachedData<QuizResult[]>(FIRESTORE_CACHE_KEYS.QUIZ_SUBMISSIONS) || [];
   }
 }
 
@@ -879,6 +970,9 @@ export async function savePeriodicTestToCloud(schedule: PeriodicTestSchedule): P
         { merge: true }
       ),
     ]);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
       markFirestoreQuotaExceeded(err);
@@ -944,6 +1038,9 @@ export async function setPeriodicTestPublishedInCloud(
         ),
       ]);
     }
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS);
+    invalidateCachePrefix('fs_cache_top_');
+    invalidateCachePrefix('fs_cache_standing_');
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
       markFirestoreQuotaExceeded(err);
@@ -1145,6 +1242,12 @@ export async function renamePeriodicTestInCloud(
       }
       await deleteDocRefsInBatches(cleanupRefs);
     }
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
+    invalidateCachePrefix('fs_cache_test_records_');
+    invalidateCachePrefix('fs_cache_top_');
+    invalidateCachePrefix('fs_cache_standing_');
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
       markFirestoreQuotaExceeded(err);
@@ -1159,15 +1262,30 @@ export async function renamePeriodicTestInCloud(
  * Admin-only helper: returns submitted record counts per test title from Firestore using server-side count().
  */
 export async function fetchTestSubmissionCountsFromCloud(
-  testTitles: string[]
+  testTitles: string[],
+  forceRefresh = false
 ): Promise<Record<string, number>> {
-  const counts: Record<string, number> = {};
-  if (isFirestoreQuotaExceeded()) return counts;
   const unique = Array.from(new Set(testTitles.map((t) => t.trim()).filter(Boolean)));
+  if (unique.length === 0) return {};
+
+  if (!forceRefresh) {
+    const cached = getCachedEntry<Record<string, number>>(
+      FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS,
+      FIRESTORE_CACHE_TTL_MS
+    );
+    if (cached.hit && unique.every((t) => typeof cached.data[t] === 'number')) {
+      return cached.data;
+    }
+  }
+
+  const stale = getStaleCachedData<Record<string, number>>(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS) || {};
+  if (isFirestoreQuotaExceeded()) return stale;
+
+  const counts: Record<string, number> = { ...stale };
   await Promise.all(
     unique.map(async (title) => {
       if (isFirestoreQuotaExceeded()) {
-        counts[title] = 0;
+        counts[title] = stale[title] ?? 0;
         return;
       }
       try {
@@ -1179,10 +1297,13 @@ export async function fetchTestSubmissionCountsFromCloud(
         if (isQuotaExceededError(err)) {
           markFirestoreQuotaExceeded(err);
         }
-        counts[title] = 0;
+        counts[title] = stale[title] ?? 0;
       }
     })
   );
+  if (!isFirestoreQuotaExceeded()) {
+    setCachedEntry(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS, counts);
+  }
   return counts;
 }
 
@@ -1194,6 +1315,8 @@ export async function deletePeriodicTestFromCloud(testId: string): Promise<void>
   try {
     const docRef = doc(db, COLLECTIONS.PERIODIC_TESTS, toSafeFirestoreId(testId));
     await deleteDoc(docRef);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
       markFirestoreQuotaExceeded(err);
@@ -1205,10 +1328,19 @@ export async function deletePeriodicTestFromCloud(testId: string): Promise<void>
 }
 
 /**
- * Fetches all periodic test schedules from Firebase Firestore once.
+ * Fetches all periodic test schedules from Firebase Firestore once (with TTL local cache).
  */
-export async function fetchPeriodicTestsFromCloud(): Promise<PeriodicTestSchedule[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchPeriodicTestsFromCloud(forceRefresh = false): Promise<PeriodicTestSchedule[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<PeriodicTestSchedule[]>(
+      FIRESTORE_CACHE_KEYS.PERIODIC_TESTS,
+      FIRESTORE_CACHE_TTL_MS
+    );
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<PeriodicTestSchedule[]>(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.PERIODIC_TESTS), limit(50)));
     const list: PeriodicTestSchedule[] = [];
@@ -1226,10 +1358,11 @@ export async function fetchPeriodicTestsFromCloud(): Promise<PeriodicTestSchedul
       }
     });
     list.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    setCachedEntry(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching periodic tests', err);
-    return [];
+    return getStaleCachedData<PeriodicTestSchedule[]>(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS) || [];
   }
 }
 
@@ -1335,6 +1468,7 @@ export async function savePostToCloud(post: ForumPost): Promise<void> {
     });
     const docRef = doc(db, COLLECTIONS.POSTS, docId);
     await setDoc(docRef, payload, { merge: true });
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.POSTS);
     console.info(`[Firebase] Saved forum post to Firestore: ${docId} (${post.title})`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -1356,6 +1490,7 @@ export async function deletePostFromCloud(postId: string): Promise<void> {
     const docId = toSafeFirestoreId(postId);
     const docRef = doc(db, COLLECTIONS.POSTS, docId);
     await deleteDoc(docRef);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.POSTS);
     console.info(`[Firebase] Deleted forum post: ${docId}`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -1369,10 +1504,16 @@ export async function deletePostFromCloud(postId: string): Promise<void> {
 }
 
 /**
- * Fetches all class forum posts from Firebase Firestore once.
+ * Fetches all class forum posts from Firebase Firestore once (with TTL local cache).
  */
-export async function fetchPostsFromCloud(): Promise<ForumPost[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchPostsFromCloud(forceRefresh = false): Promise<ForumPost[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<ForumPost[]>(FIRESTORE_CACHE_KEYS.POSTS, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<ForumPost[]>(FIRESTORE_CACHE_KEYS.POSTS) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.POSTS), limit(100)));
     const list: ForumPost[] = [];
@@ -1383,10 +1524,11 @@ export async function fetchPostsFromCloud(): Promise<ForumPost[]> {
       }
     });
     list.sort((a, b) => (b.createdAtMs || Date.parse(b.createdAt) || 0) - (a.createdAtMs || Date.parse(a.createdAt) || 0));
+    setCachedEntry(FIRESTORE_CACHE_KEYS.POSTS, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching forum posts', err);
-    return [];
+    return getStaleCachedData<ForumPost[]>(FIRESTORE_CACHE_KEYS.POSTS) || [];
   }
 }
 
@@ -1542,6 +1684,13 @@ export async function saveTestRecordToCloud(
     const docRef = doc(db, COLLECTIONS.TEST_RECORDS, docId);
     await setDoc(docRef, payload, { merge: true });
     await syncTestRecordToAnonymousLeaderboards(record, growthInfo);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.MY_TEST_RECORDS(record.studentNumber));
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
+    const testKey = toTestLeaderboardId(record.testTitle);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.TOP_RANKINGS(testKey));
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.TOP_GROWTH(testKey));
+    invalidateCachePrefix(`fs_cache_standing_${testKey}_`);
     console.info(`[Firebase] Saved test record and anonymous leaderboard entry: ${docId}`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {
@@ -1555,12 +1704,23 @@ export async function saveTestRecordToCloud(
 }
 
 /**
- * Fetches ONLY the logged-in student's own test score records from Firestore.
+ * Fetches ONLY the logged-in student's own test score records from Firestore (with TTL local cache).
  * Uses `where('studentNumber', '==', studentNumber)` so other students' raw records
  * are never transferred over the network.
  */
-export async function fetchMyTestRecordsFromCloud(studentNumber: number): Promise<TestRecord[]> {
-  if (!studentNumber || isFirestoreQuotaExceeded()) return [];
+export async function fetchMyTestRecordsFromCloud(
+  studentNumber: number,
+  forceRefresh = false
+): Promise<TestRecord[]> {
+  if (!studentNumber || studentNumber === 999) return [];
+  const cacheKey = FIRESTORE_CACHE_KEYS.MY_TEST_RECORDS(studentNumber);
+  if (!forceRefresh) {
+    const cached = getCachedEntry<TestRecord[]>(cacheKey, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<TestRecord[]>(cacheKey) || [];
+  }
   try {
     const q = query(
       collection(db, COLLECTIONS.TEST_RECORDS),
@@ -1578,10 +1738,11 @@ export async function fetchMyTestRecordsFromCloud(studentNumber: number): Promis
         });
       }
     });
+    setCachedEntry(cacheKey, list);
     return list;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching own test records', err);
-    return [];
+    return getStaleCachedData<TestRecord[]>(cacheKey) || [];
   }
 }
 
@@ -1625,10 +1786,19 @@ export function subscribeToMyTestRecords(
 }
 
 /**
- * Fetches available test titles from `testLeaderboards` metadata docs without downloading any scores.
+ * Fetches available test titles from `testLeaderboards` metadata docs without downloading any scores (with TTL cache).
  */
-export async function fetchLeaderboardTestTitles(): Promise<string[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchLeaderboardTestTitles(forceRefresh = false): Promise<string[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<string[]>(
+      FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES,
+      FIRESTORE_CACHE_TTL_MS
+    );
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<string[]>(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.TEST_LEADERBOARDS), limit(50)));
     const titles: string[] = [];
@@ -1638,24 +1808,34 @@ export async function fetchLeaderboardTestTitles(): Promise<string[]> {
         titles.push(data.testTitle.trim());
       }
     });
+    setCachedEntry(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES, titles);
     return titles;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching leaderboard test titles', err);
-    return [];
+    return getStaleCachedData<string[]>(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES) || [];
   }
 }
 
 /**
- * Fetches ONLY the top `limitCount` anonymous score entries for a test via server-side orderBy + limit.
+ * Fetches ONLY the top `limitCount` anonymous score entries for a test via server-side orderBy + limit (with TTL cache).
  * Lower-ranked records are NEVER downloaded to the client.
  */
 export async function fetchPublicTopLeaderboard(
   testTitle: string,
-  limitCount = PUBLIC_TOP_LIMIT
+  limitCount = PUBLIC_TOP_LIMIT,
+  forceRefresh = false
 ): Promise<AnonymousRankEntry[]> {
-  if (!testTitle || isFirestoreQuotaExceeded()) return [];
+  if (!testTitle) return [];
+  const testId = toTestLeaderboardId(testTitle);
+  const cacheKey = FIRESTORE_CACHE_KEYS.TOP_RANKINGS(testId);
+  if (!forceRefresh) {
+    const cached = getCachedEntry<AnonymousRankEntry[]>(cacheKey, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<AnonymousRankEntry[]>(cacheKey) || [];
+  }
   try {
-    const testId = toTestLeaderboardId(testTitle);
     const q = query(
       collection(db, COLLECTIONS.TEST_LEADERBOARDS, testId, 'entries'),
       orderBy('scoreRate', 'desc'),
@@ -1691,10 +1871,12 @@ export async function fetchPublicTopLeaderboard(
         });
       }
     });
-    return calculateAnonymousRankingsFromEntries(entries, limitCount);
+    const ranked = calculateAnonymousRankingsFromEntries(entries, limitCount);
+    setCachedEntry(cacheKey, ranked);
+    return ranked;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching top leaderboard', err);
-    return [];
+    return getStaleCachedData<AnonymousRankEntry[]>(cacheKey) || [];
   }
 }
 
@@ -1763,11 +1945,20 @@ export function subscribeToPublicTopLeaderboard(
  */
 export async function fetchPublicTopGrowthLeaderboard(
   testTitle: string,
-  limitCount = PUBLIC_TOP_LIMIT
+  limitCount = PUBLIC_TOP_LIMIT,
+  forceRefresh = false
 ): Promise<AnonymousGrowthEntry[]> {
-  if (!testTitle || isFirestoreQuotaExceeded()) return [];
+  if (!testTitle) return [];
+  const testId = toTestLeaderboardId(testTitle);
+  const cacheKey = FIRESTORE_CACHE_KEYS.TOP_GROWTH(testId);
+  if (!forceRefresh) {
+    const cached = getCachedEntry<AnonymousGrowthEntry[]>(cacheKey, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<AnonymousGrowthEntry[]>(cacheKey) || [];
+  }
   try {
-    const testId = toTestLeaderboardId(testTitle);
     const q = query(
       collection(db, COLLECTIONS.GROWTH_LEADERBOARDS, testId, 'entries'),
       orderBy('rateDelta', 'desc'),
@@ -1783,10 +1974,12 @@ export async function fetchPublicTopGrowthLeaderboard(
         });
       }
     });
-    return calculateAnonymousGrowthFromEntries(entries, limitCount);
+    const ranked = calculateAnonymousGrowthFromEntries(entries, limitCount);
+    setCachedEntry(cacheKey, ranked);
+    return ranked;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching top growth leaderboard', err);
-    return [];
+    return getStaleCachedData<AnonymousGrowthEntry[]>(cacheKey) || [];
   }
 }
 
@@ -1837,17 +2030,40 @@ export function subscribeToPublicTopGrowthLeaderboard(
 export async function fetchMyServerRankStanding(
   testTitle: string,
   myScoreRate: number | null,
-  myRateDelta: number | null
+  myRateDelta: number | null,
+  forceRefresh = false
 ): Promise<{
   totalParticipants: number;
   myRank: number | null;
   growthRank: number | null;
 }> {
-  if (!testTitle || isFirestoreQuotaExceeded()) {
+  if (!testTitle) {
     return { totalParticipants: 0, myRank: null, growthRank: null };
   }
+  const testId = toTestLeaderboardId(testTitle);
+  const cacheKey = FIRESTORE_CACHE_KEYS.RANK_STANDING(
+    testId,
+    myScoreRate === null ? 'none' : String(myScoreRate),
+    myRateDelta === null ? 'none' : String(myRateDelta)
+  );
+  if (!forceRefresh) {
+    const cached = getCachedEntry<{
+      totalParticipants: number;
+      myRank: number | null;
+      growthRank: number | null;
+    }>(cacheKey, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return (
+      getStaleCachedData<{
+        totalParticipants: number;
+        myRank: number | null;
+        growthRank: number | null;
+      }>(cacheKey) || { totalParticipants: 0, myRank: null, growthRank: null }
+    );
+  }
   try {
-    const testId = toTestLeaderboardId(testTitle);
     const entriesCol = collection(db, COLLECTIONS.TEST_LEADERBOARDS, testId, 'entries');
     const totalSnap = await getCountFromServer(entriesCol);
     const totalParticipants = totalSnap.data().count;
@@ -1869,10 +2085,18 @@ export async function fetchMyServerRankStanding(
       growthRank = aheadGrowthSnap.data().count + 1;
     }
 
-    return { totalParticipants, myRank, growthRank };
+    const result = { totalParticipants, myRank, growthRank };
+    setCachedEntry(cacheKey, result);
+    return result;
   } catch (err: any) {
     handleFirestoreReadIssue('Error counting server rank standing', err);
-    return { totalParticipants: 0, myRank: null, growthRank: null };
+    return (
+      getStaleCachedData<{
+        totalParticipants: number;
+        myRank: number | null;
+        growthRank: number | null;
+      }>(cacheKey) || { totalParticipants: 0, myRank: null, growthRank: null }
+    );
   }
 }
 
@@ -1885,10 +2109,19 @@ async function deleteDocRefsInBatches(refs: any[]): Promise<void> {
 }
 
 /**
- * Fetches all deleted periodic test titles (tombstones) from Firestore.
+ * Fetches all deleted periodic test titles (tombstones) from Firestore (with TTL cache).
  */
-export async function fetchDeletedTestTitlesFromCloud(): Promise<string[]> {
-  if (isFirestoreQuotaExceeded()) return [];
+export async function fetchDeletedTestTitlesFromCloud(forceRefresh = false): Promise<string[]> {
+  if (!forceRefresh) {
+    const cached = getCachedEntry<string[]>(
+      FIRESTORE_CACHE_KEYS.DELETED_TEST_TITLES,
+      FIRESTORE_CACHE_TTL_MS
+    );
+    if (cached.hit) return cached.data;
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<string[]>(FIRESTORE_CACHE_KEYS.DELETED_TEST_TITLES) || [];
+  }
   try {
     const snap = await getDocs(query(collection(db, COLLECTIONS.DELETED_TESTS), limit(50)));
     const titles: string[] = [];
@@ -1898,10 +2131,11 @@ export async function fetchDeletedTestTitlesFromCloud(): Promise<string[]> {
         titles.push(data.title.trim());
       }
     });
+    setCachedEntry(FIRESTORE_CACHE_KEYS.DELETED_TEST_TITLES, titles);
     return titles;
   } catch (err: any) {
     handleFirestoreReadIssue('Error fetching deleted test titles', err);
-    return [];
+    return getStaleCachedData<string[]>(FIRESTORE_CACHE_KEYS.DELETED_TEST_TITLES) || [];
   }
 }
 
@@ -1945,6 +2179,7 @@ export async function clearDeletedTestTombstone(testTitle: string): Promise<void
   try {
     const safeId = toTestLeaderboardId(trimmed);
     await deleteDoc(doc(db, COLLECTIONS.DELETED_TESTS, safeId));
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.DELETED_TEST_TITLES);
   } catch (err: any) {
     handleFirestoreReadIssue('Failed to clear deleted test tombstone', err);
   }
@@ -2014,6 +2249,13 @@ export async function cascadeDeleteTestFromCloud(
     if (refsToDelete.length > 0) {
       await deleteDocRefsInBatches(refsToDelete);
     }
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.DELETED_TEST_TITLES);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
+    invalidateCachePrefix('fs_cache_test_records_');
+    invalidateCachePrefix('fs_cache_top_');
+    invalidateCachePrefix('fs_cache_standing_');
     console.info(`[Firebase] Cascade deleted test "${trimmedTitle || testId}" (${refsToDelete.length} docs)`);
   } catch (err: any) {
     if (isQuotaExceededError(err)) {

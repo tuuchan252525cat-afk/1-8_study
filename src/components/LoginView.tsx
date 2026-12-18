@@ -42,7 +42,8 @@ export const LoginView: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [loginMode, fetchAdminStatus]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loginMode]);
 
   const handleModeSwitch = (mode: 'student' | 'admin') => {
     setLoginMode(mode);

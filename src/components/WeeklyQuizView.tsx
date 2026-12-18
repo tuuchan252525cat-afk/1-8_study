@@ -16,10 +16,22 @@ import {
   Trophy,
   Target,
   Award,
+  RefreshCw,
 } from 'lucide-react';
 
 export const WeeklyQuizView: React.FC = () => {
-  const { quizzes, submitQuiz, getQuizAnonymousRankings, getMyQuizStanding, setCurrentTab } = useApp();
+  const { quizzes, submitQuiz, getQuizAnonymousRankings, getMyQuizStanding, setCurrentTab, refreshQuizzesData } = useApp();
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const handleManualRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await refreshQuizzesData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   // Mode: regular weekly quizzes vs AI predicted quizzes
   const [activeTabType, setActiveTabType] = useState<'weekly' | 'ai'>('weekly');
@@ -546,21 +558,34 @@ export const WeeklyQuizView: React.FC = () => {
             </button>
           </div>
 
-          {/* 2. "▽ 条件を選ぶ" Filter Button (Modeled on 39204_0.jpg) */}
+          {/* 2. "▽ 条件を選ぶ" Filter Button & Refresh Button */}
           <div className="text-center py-1">
-            <button
-              onClick={() => setIsFilterOpen(!isFilterOpen)}
-              className="inline-flex items-center justify-center gap-1.5 px-6 py-2.5 rounded-full bg-white border border-stone-300 hover:border-slate-800 text-xs sm:text-sm font-black text-slate-800 shadow-2xs transition-all cursor-pointer"
-            >
-              <Filter className="w-3.5 h-3.5 text-stone-600" />
-              <span>
-                {filterCondition === 'all'
-                  ? '▽ 条件を選ぶ'
-                  : filterCondition === 'not_taken'
-                  ? '▽ 条件: 未受験'
-                  : '▽ 条件: 受験済み'}
-              </span>
-            </button>
+            <div className="inline-flex items-center justify-center gap-2 flex-wrap">
+              <button
+                onClick={() => setIsFilterOpen(!isFilterOpen)}
+                className="inline-flex items-center justify-center gap-1.5 px-6 py-2.5 rounded-full bg-white border border-stone-300 hover:border-slate-800 text-xs sm:text-sm font-black text-slate-800 shadow-2xs transition-all cursor-pointer"
+              >
+                <Filter className="w-3.5 h-3.5 text-stone-600" />
+                <span>
+                  {filterCondition === 'all'
+                    ? '▽ 条件を選ぶ'
+                    : filterCondition === 'not_taken'
+                    ? '▽ 条件: 未受験'
+                    : '▽ 条件: 受験済み'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleManualRefresh}
+                disabled={isRefreshing}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-stone-100 hover:bg-stone-200 border border-stone-300 text-xs font-black text-slate-700 shadow-2xs transition-all cursor-pointer disabled:opacity-60"
+                title="最新の小テスト・受験結果を取得"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-[#1c603a] ${isRefreshing ? 'animate-spin' : ''}`} />
+                <span>更新</span>
+              </button>
+            </div>
 
             {/* Filter Dropdown Pills */}
             {isFilterOpen && (

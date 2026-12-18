@@ -77,17 +77,15 @@ import {
   renamePeriodicTestInCloud,
   fetchTestSubmissionCountsFromCloud,
   fetchPeriodicTestsFromCloud,
-  subscribeToPeriodicTests,
   fetchDeletedTestTitlesFromCloud,
   clearDeletedTestTombstone,
   cascadeDeleteTestFromCloud,
   savePostToCloud,
   deletePostFromCloud,
   fetchPostsFromCloud,
-  subscribeToPosts,
   saveTestRecordToCloud,
   syncTestRecordToAnonymousLeaderboards,
-  subscribeToMyTestRecords,
+  fetchMyTestRecordsFromCloud,
   fetchLeaderboardTestTitles,
   fetchPublicTopLeaderboard,
   fetchPublicTopGrowthLeaderboard,
@@ -95,6 +93,7 @@ import {
   isOctoberPost,
   isFirestoreQuotaExceeded,
   resetFirestoreQuotaFlag,
+  QUOTA_LIMIT_MESSAGE,
 } from '../utils/firebase';
 
 import { AppTab } from '../types';
@@ -131,7 +130,7 @@ interface AppContextType {
   setActiveTestTitle: (title: string) => void;
   isActiveTestPublished: boolean;
   adminTests: AdminTestSummary[];
-  refreshAdminTests: () => Promise<void>;
+  refreshAdminTests: (forceRefresh?: boolean) => Promise<void>;
   saveMyScore: (
     testTitle: string,
     testDate: string,
@@ -210,6 +209,8 @@ interface AppContextType {
   cloudSyncStatus: 'connected' | 'syncing' | 'error';
   cloudSyncError: string | null;
   retryCloudSync: () => Promise<void>;
+  refreshScoresData: () => Promise<void>;
+  refreshQuizzesData: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -334,6 +335,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const isHydratedRef = useRef<boolean>(false);
   const hasSyncedCloudQuizzesRef = useRef<boolean>(false);
   const syncedLeaderboardSigRef = useRef<Map<string, string>>(new Map());
+  const lastForcedStandingTickRef = useRef<number>(0);
   const [isStorageHydrated, setIsStorageHydrated] = useState<boolean>(false);
 
   // Async Storage Hydration on Mount: Loads from IndexedDB & Server Storage first,
@@ -550,7 +552,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
           if (isFirestoreQuotaExceeded()) {
             setCloudSyncStatus('error');
-            setCloudSyncError('Firestoreの日次無料枠に達したため、ローカル・サーバー保存で継続動作中です');
+            setCloudSyncError(QUOTA_LIMIT_MESSAGE);
           } else {
             setCloudSyncStatus('connected');
             setCloudSyncError(null);
@@ -678,7 +680,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       if (isFirestoreQuotaExceeded()) {
         setCloudSyncStatus('error');
-        setCloudSyncError('Firestoreの日次無料枠に達したため、ローカル・サーバー保存で継続動作中です');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
       }
     };
 
@@ -696,32 +698,51 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [deletedTestTitles]);
 
-  // Real-time Firestore subscription for Periodic Test Schedules (active only when logged in)
+  // One-time TTL-cached fetch for Periodic Test Schedules (avoids persistent onSnapshot reads)
   useEffect(() => {
     if (!isStorageHydrated || !isLoggedIn) return;
-    const unsubscribe = subscribeToPeriodicTests((cloudList) => {
-      if (!cloudList) return;
-      const filteredCloud = cloudList
-        .filter((p) => p?.title && !deletedTestTitlesRef.current.has(p.title.trim()))
-        .map((p) => ({
-          ...p,
-          subjectMaxScores: normalizeSubjectMaxScores(p.subjectMaxScores),
-          enabledSubjects: normalizeEnabledSubjects(p.enabledSubjects),
-        }));
-      setPeriodicTests((prev) => {
-        if (filteredCloud.length === 0 && prev.length === 0) return prev;
-        if (isHydratedRef.current) {
-          setPersistentItem(STORAGE_KEYS.PERIODIC_TESTS, filteredCloud);
+    let cancelled = false;
+
+    const loadPeriodicTests = async () => {
+      try {
+        const cloudList = await fetchPeriodicTestsFromCloud(false);
+        if (cancelled) return;
+        if (isFirestoreQuotaExceeded()) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(QUOTA_LIMIT_MESSAGE);
         }
-        return filteredCloud;
-      });
-    });
-    return () => unsubscribe();
+        if (!cloudList || cloudList.length === 0) return;
+        const filteredCloud = cloudList
+          .filter((p) => p?.title && !deletedTestTitlesRef.current.has(p.title.trim()))
+          .map((p) => ({
+            ...p,
+            subjectMaxScores: normalizeSubjectMaxScores(p.subjectMaxScores),
+            enabledSubjects: normalizeEnabledSubjects(p.enabledSubjects),
+          }));
+        setPeriodicTests((prev) => {
+          if (filteredCloud.length === 0 && prev.length === 0) return prev;
+          if (isHydratedRef.current) {
+            setPersistentItem(STORAGE_KEYS.PERIODIC_TESTS, filteredCloud);
+          }
+          return filteredCloud;
+        });
+      } catch (e) {
+        if (!cancelled && isFirestoreQuotaExceeded()) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+        }
+      }
+    };
+
+    loadPeriodicTests();
+    return () => {
+      cancelled = true;
+    };
   }, [isStorageHydrated, isLoggedIn]);
 
-  // Real-time Firestore subscription ONLY for the logged-in user's own Test Records
+  // One-time TTL-cached fetch ONLY for the logged-in student's own Test Records (skipped for admin #999)
   useEffect(() => {
-    if (!isStorageHydrated || !isLoggedIn || !currentStudentNum) return;
+    if (!isStorageHydrated || !isLoggedIn || !currentStudentNum || currentStudentNum === 999 || Boolean(adminSession)) return;
     let cancelled = false;
 
     // Purge any stale records belonging to other accounts when switching accounts
@@ -747,35 +768,46 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         .catch(() => {});
     }
 
-    const unsubscribe = subscribeToMyTestRecords(currentStudentNum, (cloudList) => {
-      if (cancelled || !cloudList) return;
-      const cloudFiltered = cloudList.filter(
-        (r) => r?.testTitle && !deletedTestTitlesRef.current.has(r.testTitle.trim())
-      );
-      setTestRecords((prev) => {
-        const ownPrev = prev.filter(
-          (r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim())
-        );
-        if (cloudFiltered.length === 0 && ownPrev.length === 0) return ownPrev;
-        const map = new Map<string, TestRecord>();
-        [...ownPrev, ...cloudFiltered].forEach((r) => {
-          if (!r?.id || !r?.testTitle || r.studentNumber !== currentStudentNum) return;
-          const key = `${r.testTitle}__${r.studentNumber}`;
-          map.set(key, mergeTestRecord(map.get(key), r));
-        });
-        const merged = Array.from(map.values());
-        if (isHydratedRef.current) {
-          setPersistentItem(STORAGE_KEYS.TEST_RECORDS, merged);
+    fetchMyTestRecordsFromCloud(currentStudentNum, false)
+      .then((cloudList) => {
+        if (cancelled) return;
+        if (isFirestoreQuotaExceeded()) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(QUOTA_LIMIT_MESSAGE);
         }
-        return merged;
+        if (!cloudList || cloudList.length === 0) return;
+        const cloudFiltered = cloudList.filter(
+          (r) => r?.testTitle && !deletedTestTitlesRef.current.has(r.testTitle.trim())
+        );
+        setTestRecords((prev) => {
+          const ownPrev = prev.filter(
+            (r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim())
+          );
+          if (cloudFiltered.length === 0 && ownPrev.length === 0) return ownPrev;
+          const map = new Map<string, TestRecord>();
+          [...ownPrev, ...cloudFiltered].forEach((r) => {
+            if (!r?.id || !r?.testTitle || r.studentNumber !== currentStudentNum) return;
+            const key = `${r.testTitle}__${r.studentNumber}`;
+            map.set(key, mergeTestRecord(map.get(key), r));
+          });
+          const merged = Array.from(map.values());
+          if (isHydratedRef.current) {
+            setPersistentItem(STORAGE_KEYS.TEST_RECORDS, merged);
+          }
+          return merged;
+        });
+      })
+      .catch(() => {
+        if (!cancelled && isFirestoreQuotaExceeded()) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+        }
       });
-    });
 
     return () => {
       cancelled = true;
-      unsubscribe();
     };
-  }, [isStorageHydrated, isLoggedIn, currentStudentNum]);
+  }, [isStorageHydrated, isLoggedIn, currentStudentNum, adminSession]);
 
   const isActiveTestPublished = useMemo(() => {
     if (!activeTestTitle) return false;
@@ -783,15 +815,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return Boolean(matched?.isPublished);
   }, [periodicTests, activeTestTitle]);
 
-  // Real-time Firestore subscription for Forum Posts (active only when logged in)
+  // One-time TTL-cached fetch for Forum Posts (replaces persistent onSnapshot reads)
   useEffect(() => {
     if (!isStorageHydrated || !isLoggedIn) return;
-    const unsubscribe = subscribeToPosts(
-      (cloudList) => {
-        setCloudSyncStatus('connected');
-        setCloudSyncError(null);
+    let cancelled = false;
+
+    fetchPostsFromCloud(false)
+      .then((cloudList) => {
+        if (cancelled) return;
+        if (isFirestoreQuotaExceeded()) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+        } else {
+          setCloudSyncStatus('connected');
+          setCloudSyncError(null);
+        }
+        if (!cloudList || cloudList.length === 0) return;
         setPosts((prev) => {
-          const filteredCloud = (cloudList || []).filter((p) => p && !isOctoberPost(p));
+          const filteredCloud = cloudList.filter((p) => p && !isOctoberPost(p));
           const cloudIdSet = new Set(filteredCloud.map((c) => c.id));
           const map = new Map<string, ForumPost>();
           filteredCloud.forEach((p) => {
@@ -813,15 +854,17 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
           return merged;
         });
-      },
-      (err) => {
-        if (isFirestoreQuotaExceeded()) {
+      })
+      .catch(() => {
+        if (!cancelled && isFirestoreQuotaExceeded()) {
           setCloudSyncStatus('error');
-          setCloudSyncError(err.message);
+          setCloudSyncError(QUOTA_LIMIT_MESSAGE);
         }
-      }
-    );
-    return () => unsubscribe();
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [isStorageHydrated, isLoggedIn]);
 
   // Persistent State Effects (GUARDED: never overwrite storage before hydration completes!)
@@ -1274,12 +1317,48 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return calculateLowestAverageRateDelta(myActiveTestRecord, myAllRecords);
   }, [myActiveTestRecord, myAllRecords]);
 
-  // Mirror only the logged-in user's own test records to anonymous leaderboards when values actually change
+  const myActiveScoreRate = useMemo(() => {
+    if (!myActiveTestRecord) return null;
+    return calcRatePercent(myActiveTestRecord.totalScore, getRecordMaxScore(myActiveTestRecord)) ?? null;
+  }, [myActiveTestRecord]);
+
+  const myActiveRateDelta = useMemo(() => {
+    return myActiveGrowth ? myActiveGrowth.rateDelta : null;
+  }, [myActiveGrowth]);
+
+  // Mirror only the logged-in student's own test records when values actually change (persisted sig prevents redundant writes on reload)
   useEffect(() => {
-    if (!isHydratedRef.current || !isLoggedIn || !currentStudentNum || isFirestoreQuotaExceeded()) return;
+    if (
+      !isHydratedRef.current ||
+      !isLoggedIn ||
+      !currentStudentNum ||
+      currentStudentNum === 999 ||
+      Boolean(adminSession) ||
+      isFirestoreQuotaExceeded()
+    ) {
+      return;
+    }
+    const sigStorageKey = `classhub_synced_lb_sigs_s${currentStudentNum}_v1`;
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        const storedRaw = window.localStorage.getItem(sigStorageKey);
+        if (storedRaw) {
+          const parsed = JSON.parse(storedRaw) as Record<string, string>;
+          Object.entries(parsed).forEach(([k, v]) => {
+            if (!syncedLeaderboardSigRef.current.has(k)) {
+              syncedLeaderboardSigRef.current.set(k, v);
+            }
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     const ownRecords = [...myAllRecords].sort((a, b) =>
       (a.testDate || '').localeCompare(b.testDate || '')
     );
+    let hasNewSync = false;
     ownRecords.forEach((rec) => {
       const { rateDelta } = calculateLowestAverageRateDelta(rec, ownRecords);
       const maxScore = getRecordMaxScore(rec);
@@ -1289,11 +1368,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return;
       }
       syncedLeaderboardSigRef.current.set(sigKey, sigVal);
+      hasNewSync = true;
       syncTestRecordToAnonymousLeaderboards(rec, { rateDelta }).catch(() => {});
     });
-  }, [myAllRecords, currentStudentNum, isLoggedIn]);
 
-  // Fetch TOP-N public rankings, server-side rank standing & participant count ONLY when logged in and activeTestTitle is published
+    if (hasNewSync && typeof window !== 'undefined' && window.localStorage) {
+      try {
+        const obj: Record<string, string> = {};
+        syncedLeaderboardSigRef.current.forEach((v, k) => {
+          if (k.startsWith(`${currentStudentNum}::`)) obj[k] = v;
+        });
+        window.localStorage.setItem(sigStorageKey, JSON.stringify(obj));
+      } catch {
+        // ignore
+      }
+    }
+  }, [myAllRecords, currentStudentNum, isLoggedIn, adminSession]);
+
+  // Fetch TOP-N public rankings, server-side rank standing & participant count (TTL cached, primitive dependencies)
   useEffect(() => {
     if (!isLoggedIn || !activeTestTitle || deletedTestTitlesRef.current.has(activeTestTitle) || !isActiveTestPublished) {
       setCloudTopRankings([]);
@@ -1308,17 +1400,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return;
     }
     let cancelled = false;
-
-    const myScoreRate = myActiveTestRecord
-      ? (calcRatePercent(myActiveTestRecord.totalScore, getRecordMaxScore(myActiveTestRecord)) ?? null)
-      : null;
-    const myRateDelta = myActiveGrowth ? myActiveGrowth.rateDelta : null;
+    const forceRefresh = standingRefreshTick > lastForcedStandingTickRef.current;
+    if (forceRefresh) {
+      lastForcedStandingTickRef.current = standingRefreshTick;
+    }
 
     const loadStanding = async () => {
       const [cloudStanding, topRanks, topGrowth, serverRes] = await Promise.all([
-        fetchMyServerRankStanding(activeTestTitle, myScoreRate, myRateDelta),
-        fetchPublicTopLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT),
-        fetchPublicTopGrowthLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT),
+        fetchMyServerRankStanding(activeTestTitle, myActiveScoreRate, myActiveRateDelta, forceRefresh),
+        fetchPublicTopLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT, forceRefresh),
+        fetchPublicTopGrowthLeaderboard(activeTestTitle, PUBLIC_TOP_LIMIT, forceRefresh),
         !isStaticDeployment()
           ? fetch(
               `/api/data/rankings?testTitle=${encodeURIComponent(activeTestTitle)}&studentNumber=${encodeURIComponent(
@@ -1331,6 +1422,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ]);
 
       if (cancelled) return;
+
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      }
 
       setCloudTopRankings(limitTopRankings(topRanks, PUBLIC_TOP_LIMIT));
       setCloudTopGrowthRankings(limitTopGrowthRankings(topGrowth, PUBLIC_TOP_LIMIT));
@@ -1390,7 +1486,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => {
       cancelled = true;
     };
-  }, [isLoggedIn, activeTestTitle, isActiveTestPublished, currentStudentNum, myActiveTestRecord, myActiveGrowth, standingRefreshTick]);
+  }, [
+    isLoggedIn,
+    activeTestTitle,
+    isActiveTestPublished,
+    currentStudentNum,
+    myActiveScoreRate,
+    myActiveRateDelta,
+    standingRefreshTick,
+  ]);
 
   const saveMyScore = (
     testTitle: string,
@@ -1992,20 +2096,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
-  // Re-fetch forum posts and periodic test schedules from Firestore manually (for recovery if network drops)
+  // Re-fetch forum posts and periodic test schedules from Firestore manually (bypasses TTL cache)
   const retryCloudSync = async () => {
     resetFirestoreQuotaFlag();
     setCloudSyncStatus('syncing');
     setCloudSyncError(null);
     try {
       const [cloudPosts, cloudTests] = await Promise.all([
-        fetchPostsFromCloud(),
-        fetchPeriodicTestsFromCloud(),
+        fetchPostsFromCloud(true),
+        fetchPeriodicTestsFromCloud(true),
       ]);
 
       if (isFirestoreQuotaExceeded()) {
         setCloudSyncStatus('error');
-        setCloudSyncError('Firestoreの日次無料枠に達しています（太平洋時間0時にリセット）。現在はローカル・サーバー保存で動作中です。');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
         return;
       }
 
@@ -2035,9 +2139,138 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
 
       setCloudSyncStatus('connected');
-    } catch (e: any) {
-      setCloudSyncStatus('error');
-      setCloudSyncError(e?.message || 'Firestore再同期に失敗しました');
+    } catch {
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      } else {
+        setCloudSyncStatus('error');
+        setCloudSyncError('最新データの取得に失敗しました（キャッシュを表示中）');
+      }
+    }
+  };
+
+  // Manual refresh for Scores & Rankings view (bypasses TTL cache on explicit user click)
+  const refreshScoresData = async () => {
+    resetFirestoreQuotaFlag();
+    setCloudSyncStatus('syncing');
+    setCloudSyncError(null);
+    try {
+      const [cloudTests, cloudDeleted, cloudLbTitles, cloudOwnRecords] = await Promise.all([
+        fetchPeriodicTestsFromCloud(true),
+        fetchDeletedTestTitlesFromCloud(true),
+        fetchLeaderboardTestTitles(true),
+        currentStudentNum && currentStudentNum !== 999 && !adminSession
+          ? fetchMyTestRecordsFromCloud(currentStudentNum, true)
+          : Promise.resolve([] as TestRecord[]),
+      ]);
+
+      if (cloudDeleted.length > 0) {
+        const normalizedDel = Array.from(new Set(cloudDeleted.map((t) => t.trim()).filter(Boolean)));
+        setDeletedTestTitles((prev) => {
+          const merged = Array.from(new Set([...prev, ...normalizedDel]));
+          deletedTestTitlesRef.current = new Set(merged);
+          return merged;
+        });
+      }
+
+      if (cloudTests.length > 0) {
+        const filtered = cloudTests.filter((p) => p?.title && !deletedTestTitlesRef.current.has(p.title.trim()));
+        setPeriodicTests(filtered);
+        if (isHydratedRef.current) {
+          setPersistentItem(STORAGE_KEYS.PERIODIC_TESTS, filtered);
+        }
+      }
+
+      if (cloudLbTitles.length > 0) {
+        const filteredTitles = cloudLbTitles.filter((t) => !deletedTestTitlesRef.current.has(t));
+        setLeaderboardTestTitles((prev) => Array.from(new Set([...prev, ...filteredTitles])));
+      }
+
+      if (cloudOwnRecords.length > 0 && currentStudentNum && currentStudentNum !== 999) {
+        setTestRecords((prev) => {
+          const ownPrev = prev.filter(
+            (r) => r.studentNumber === currentStudentNum && !deletedTestTitlesRef.current.has(r.testTitle.trim())
+          );
+          const map = new Map<string, TestRecord>();
+          [...ownPrev, ...cloudOwnRecords].forEach((r) => {
+            if (!r?.id || !r?.testTitle || r.studentNumber !== currentStudentNum) return;
+            const key = `${r.testTitle}__${r.studentNumber}`;
+            map.set(key, mergeTestRecord(map.get(key), r));
+          });
+          return Array.from(map.values());
+        });
+      }
+
+      setStandingRefreshTick((t) => t + 1);
+
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      } else {
+        setCloudSyncStatus('connected');
+      }
+    } catch {
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      }
+    }
+  };
+
+  // Manual refresh for Quizzes & Submissions view (bypasses TTL cache on explicit user click)
+  const refreshQuizzesData = async () => {
+    resetFirestoreQuotaFlag();
+    setCloudSyncStatus('syncing');
+    setCloudSyncError(null);
+    try {
+      const [cloudQuizzes, cloudSubs] = await Promise.all([
+        fetchQuizzesFromCloud(true),
+        fetchQuizSubmissionsFromCloud(true),
+      ]);
+
+      if (cloudQuizzes.length > 0) {
+        setQuizzes(cloudQuizzes);
+        if (isHydratedRef.current) {
+          setPersistentItem(STORAGE_KEYS.QUIZZES, cloudQuizzes);
+        }
+      }
+
+      if (cloudSubs.length > 0) {
+        setQuizSubmissions((prev) => {
+          const map = new Map<string, QuizResult>();
+          [...prev, ...cloudSubs].forEach((s) => {
+            if (!s?.quizId || !s?.studentNumber) return;
+            const key = `${s.quizId}_student_${s.studentNumber}`;
+            const existing = map.get(key);
+            if (!existing) {
+              map.set(key, s);
+            } else {
+              const prevAttempts = existing.attemptCount ?? 1;
+              const nextAttempts = s.attemptCount ?? 1;
+              const chosen = nextAttempts >= prevAttempts ? s : existing;
+              map.set(key, {
+                ...chosen,
+                bestScore: Math.max(existing.bestScore ?? existing.score, s.bestScore ?? s.score),
+                attemptCount: Math.max(prevAttempts, nextAttempts),
+              });
+            }
+          });
+          return Array.from(map.values());
+        });
+      }
+
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      } else {
+        setCloudSyncStatus('connected');
+      }
+    } catch {
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      }
     }
   };
 
@@ -2154,11 +2387,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   };
 
-  // Admin: Refresh test summaries (submission counts & publication state)
-  const refreshAdminTests = async () => {
+  // Admin: Refresh test summaries (submission counts & publication state) — uses TTL cache unless forceRefresh = true
+  const refreshAdminTests = async (forceRefresh = false) => {
     if (!isAdmin) {
       setAdminTests([]);
       return;
+    }
+
+    if (forceRefresh) {
+      resetFirestoreQuotaFlag();
     }
 
     const deletedSet = new Set(deletedTestTitlesRef.current);
@@ -2232,7 +2469,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     try {
       const titles = Array.from(mergedMap.keys());
-      const cloudCounts = await fetchTestSubmissionCountsFromCloud(titles);
+      const cloudCounts = await fetchTestSubmissionCountsFromCloud(titles, forceRefresh);
       titles.forEach((title) => {
         const current = mergedMap.get(title);
         if (current) {
@@ -2242,6 +2479,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           });
         }
       });
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      }
     } catch (e) {
       console.warn('Admin Firestore count notice:', e);
     }
@@ -2254,7 +2495,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   useEffect(() => {
     if (isAdmin && isStorageHydrated) {
-      refreshAdminTests();
+      refreshAdminTests(false);
     }
   }, [isAdmin, isStorageHydrated, periodicTests.length, availableTestTitles.length]);
 
@@ -2931,6 +3172,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         cloudSyncStatus,
         cloudSyncError,
         retryCloudSync,
+        refreshScoresData,
+        refreshQuizzesData,
       }}
     >
       {children}

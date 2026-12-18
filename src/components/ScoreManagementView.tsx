@@ -3,7 +3,7 @@ import { useApp } from '../context/AppContext';
 import { PersonalStandingCard } from './PersonalStandingCard';
 import { ScoreInputModal } from './ScoreInputModal';
 import { PUBLIC_TOP_LIMIT, calcSubjectAverage, formatSignedRate } from '../utils/privacyRankings';
-import { Plus, Award, Trophy, ShieldCheck, Clock } from 'lucide-react';
+import { Plus, Award, Trophy, ShieldCheck, Clock, RefreshCw } from 'lucide-react';
 
 export const ScoreManagementView: React.FC = () => {
   const {
@@ -15,10 +15,22 @@ export const ScoreManagementView: React.FC = () => {
     anonymousGrowthRankings,
     topScoreSummary,
     personalStanding,
+    refreshScoresData,
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<'ranks' | 'comparison' | 'growth'>('ranks');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const handleManualRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await refreshScoresData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   const isPubliclyOpen = Boolean(activeTestTitle) && isActiveTestPublished;
 
@@ -81,13 +93,26 @@ export const ScoreManagementView: React.FC = () => {
             </div>
           </div>
 
-          <button
-            onClick={() => setIsModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-white border border-stone-300 hover:border-[#1c603a] text-slate-900 hover:text-[#1c603a] text-xs font-black transition-all cursor-pointer shadow-2xs self-start sm:self-auto"
-          >
-            <Plus className="w-4 h-4 text-[#1c603a]" />
-            <span>点数を記録・追加</span>
-          </button>
+          <div className="flex items-center gap-2 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={isRefreshing}
+              className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-black transition-all cursor-pointer border border-stone-200 disabled:opacity-60"
+              title="最新のテスト日程・順位を取得"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-[#1c603a] ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>更新</span>
+            </button>
+
+            <button
+              onClick={() => setIsModalOpen(true)}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-white border border-stone-300 hover:border-[#1c603a] text-slate-900 hover:text-[#1c603a] text-xs font-black transition-all cursor-pointer shadow-2xs"
+            >
+              <Plus className="w-4 h-4 text-[#1c603a]" />
+              <span>点数を記録・追加</span>
+            </button>
+          </div>
         </div>
 
         {/* Segmented Tabs */}

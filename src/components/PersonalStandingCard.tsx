@@ -192,176 +192,234 @@ export const PersonalStandingCard: React.FC<Props> = ({ onOpenScoreInput }) => {
       )}
 
       {hasScore ? (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          {/* Card 1: 総合順位 */}
-          <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between">
-            <div className="flex items-center justify-between text-xs text-stone-500 mb-2">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-full bg-amber-100 flex items-center justify-center text-amber-700">
-                  <Award className="w-4 h-4" />
-                </div>
-                <span className="font-black text-slate-800 text-xs">総合順位</span>
-              </div>
-              {isActiveTestPublished && (
-                <span className="text-[11px] font-bold text-stone-400">
-                  {totalCount}件中
-                </span>
-              )}
-            </div>
-            <div>
-              {!isActiveTestPublished ? (
-                <>
-                  <div className="text-lg font-black text-amber-700 mt-1">
-                    集計中（公開待ち）
+        <div className="space-y-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            {/* Card 1: 総合順位 */}
+            <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between">
+              <div className="flex items-center justify-between text-xs text-stone-500 mb-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-full bg-amber-100 flex items-center justify-center text-amber-700">
+                    <Award className="w-4 h-4" />
                   </div>
-                  <p className="text-[11px] text-stone-500 font-bold mt-1.5">
-                    ◎ 管理者が公開するとクラス内順位が表示されます
-                  </p>
-                </>
-              ) : (
-                <>
-                  <div className="flex items-baseline gap-1.5 mt-1">
-                    <span className="text-3xl font-black text-slate-900 tabular-nums">
-                      {personalStanding.rank > 0 ? personalStanding.rank : '-'}
-                    </span>
-                    <span className="text-xs font-black text-slate-600">位</span>
-                  </div>
-                  <p className="text-[11px] text-[#1c603a] font-extrabold mt-1.5 flex items-center gap-1">
-                    {personalStanding.rank > 0 && totalCount > 0 ? (
-                      <span>◎ 上位 {Math.round((personalStanding.rank / totalCount) * 100)}% 以内</span>
-                    ) : (
-                      <span>◎ 順位を集計しています</span>
-                    )}
-                  </p>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Card 2: 成長度（比較対象テストを手動選択可能） */}
-          <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between gap-2">
-            <div className="flex items-center justify-between text-xs text-stone-500">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-full bg-emerald-100 flex items-center justify-center text-emerald-700">
-                  <TrendingUp className="w-4 h-4" />
+                  <span className="font-black text-slate-800 text-xs">総合順位</span>
                 </div>
-                <span className="font-black text-slate-800 text-xs">成長度（比較選択）</span>
-              </div>
-              {isActiveTestPublished && personalStanding.growthRank && (
-                <span className="text-[11px] font-extrabold text-[#1c603a]">
-                  上昇率 {personalStanding.growthRank}位
-                </span>
-              )}
-            </div>
-
-            <div>
-              <div className="flex items-baseline gap-1.5 mt-0.5 flex-wrap">
-                {hasComparableBaseline ? (
-                  <span
-                    className={`text-3xl font-black tabular-nums ${
-                      isPositiveGrowth
-                        ? 'text-[#1c603a]'
-                        : isNegativeGrowth
-                        ? 'text-rose-600'
-                        : 'text-slate-800'
-                    }`}
-                  >
-                    {formatSignedRate(effectiveGrowthDelta)}
-                  </span>
-                ) : (
-                  <span className="text-2xl font-black text-stone-400 tabular-nums">
-                    ---
+                {isActiveTestPublished && (
+                  <span className="text-[11px] font-bold text-stone-400">
+                    {totalCount}件中
                   </span>
                 )}
               </div>
-
-              <div className="mt-2 space-y-2">
-                {hasComparableBaseline ? (
+              <div>
+                {!isActiveTestPublished ? (
                   <>
-                    <label className="block">
-                      <span className="text-[10px] font-black text-stone-500 flex items-center justify-between gap-1 mb-1">
-                        <span>比較対象のテストを選択</span>
-                        {myActiveRecord?.registeredGrowth &&
-                          selectedBaselineRecord?.testTitle ===
-                            myActiveRecord.registeredGrowth.baseTestTitle && (
-                            <span className="text-[10px] font-black text-[#1c603a]">
-                              ✓ ランキング登録済み
-                            </span>
-                          )}
-                      </span>
-                      <select
-                        aria-label="比較対象のテストを選択"
-                        value={selectedBaselineRecord?.testTitle || ''}
-                        onChange={(e) => setSelectedBaselineTitle(e.target.value)}
-                        className="w-full text-[11px] font-bold text-slate-800 bg-white border border-stone-300 rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-[#1c603a] cursor-pointer"
-                      >
-                        {comparableRecords.map((rec) => {
-                          const avg = getRecordSubjectAverage(rec).toFixed(1);
-                          return (
-                            <option key={rec.id || rec.testTitle} value={rec.testTitle}>
-                              {rec.testTitle} (平均{avg}点)
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openComparePage(activeTestTitle, selectedBaselineRecord?.testTitle)
-                      }
-                      className="w-full py-2 px-2.5 rounded-xl bg-[#f4f8f5] hover:bg-[#e5f1e8] text-[#1c603a] border border-[#1c603a]/25 text-[11px] font-black transition-colors cursor-pointer text-center"
-                    >
-                      📊 詳しく比較・ランキングに登録する →
-                    </button>
+                    <div className="text-lg font-black text-amber-700 mt-1">
+                      集計中（公開待ち）
+                    </div>
+                    <p className="text-[11px] text-stone-500 font-bold mt-1.5">
+                      ◎ 管理者が公開するとクラス内順位が表示されます
+                    </p>
                   </>
                 ) : (
-                  <p className="text-[11px] text-stone-500 font-bold mt-1">
-                    比較データなし（他回の記録を追加すると比較できます）
-                  </p>
+                  <>
+                    <div className="flex items-baseline gap-1.5 mt-1">
+                      <span className="text-3xl font-black text-slate-900 tabular-nums">
+                        {personalStanding.rank > 0 ? personalStanding.rank : '-'}
+                      </span>
+                      <span className="text-xs font-black text-slate-600">位</span>
+                    </div>
+                    <p className="text-[11px] text-[#1c603a] font-extrabold mt-1.5 flex items-center gap-1">
+                      {personalStanding.rank > 0 && totalCount > 0 ? (
+                        <span>◎ 上位 {Math.round((personalStanding.rank / totalCount) * 100)}% 以内</span>
+                      ) : (
+                        <span>◎ 順位を集計しています</span>
+                      )}
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Card 2: 成長度（比較対象テストを手動選択可能） */}
+            <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-xs text-stone-500">
+                <div className="flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-full bg-emerald-100 flex items-center justify-center text-emerald-700">
+                    <TrendingUp className="w-4 h-4" />
+                  </div>
+                  <span className="font-black text-slate-800 text-xs">成長度（比較選択）</span>
+                </div>
+                {isActiveTestPublished && personalStanding.growthRank && (
+                  <span className="text-[11px] font-extrabold text-[#1c603a]">
+                    上昇率 {personalStanding.growthRank}位
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <div className="flex items-baseline gap-1.5 mt-0.5 flex-wrap">
+                  {hasComparableBaseline ? (
+                    <span
+                      className={`text-3xl font-black tabular-nums ${
+                        isPositiveGrowth
+                          ? 'text-[#1c603a]'
+                          : isNegativeGrowth
+                          ? 'text-rose-600'
+                          : 'text-slate-800'
+                      }`}
+                    >
+                      {formatSignedRate(effectiveGrowthDelta)}
+                    </span>
+                  ) : (
+                    <span className="text-2xl font-black text-stone-400 tabular-nums">
+                      ---
+                    </span>
+                  )}
+                </div>
+
+                <div className="mt-2.5 space-y-2.5">
+                  {hasComparableBaseline ? (
+                    <>
+                      <label className="block">
+                        <span className="text-[10px] font-black text-stone-500 flex items-center justify-between gap-1 mb-1">
+                          <span>比較対象のテストを選択</span>
+                          {myActiveRecord?.registeredGrowth && (
+                            <span className="text-[10px] font-black text-[#1c603a]">
+                              {selectedBaselineRecord?.testTitle ===
+                              myActiveRecord.registeredGrowth.baseTestTitle
+                                ? '✓ 登録中の基準'
+                                : '別テスト登録中'}
+                            </span>
+                          )}
+                        </span>
+                        <select
+                          aria-label="比較対象のテストを選択"
+                          value={selectedBaselineRecord?.testTitle || ''}
+                          onChange={(e) => setSelectedBaselineTitle(e.target.value)}
+                          className="w-full text-[11px] font-bold text-slate-800 bg-white border border-stone-300 rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-[#1c603a] cursor-pointer"
+                        >
+                          {comparableRecords.map((rec) => {
+                            const avg = getRecordSubjectAverage(rec).toFixed(1);
+                            return (
+                              <option key={rec.id || rec.testTitle} value={rec.testTitle}>
+                                {rec.testTitle} (平均{avg}点)
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openComparePage(activeTestTitle, selectedBaselineRecord?.testTitle)
+                        }
+                        className={`w-full py-3.5 px-4 rounded-xl text-white text-sm sm:text-base font-bold shadow-sm hover:shadow-md hover:-translate-y-0.5 active:translate-y-0 transition-all duration-150 cursor-pointer flex flex-col items-center justify-center text-center ${
+                          myActiveRecord?.registeredGrowth
+                            ? 'bg-gradient-to-r from-[#155331] to-[#1c603a] hover:from-[#124529] hover:to-[#175131] ring-2 ring-emerald-200/80'
+                            : 'bg-gradient-to-r from-[#1c603a] to-[#247a4a] hover:from-[#164d2e] hover:to-[#1c603a]'
+                        }`}
+                      >
+                        {myActiveRecord?.registeredGrowth ? (
+                          <>
+                            <span className="leading-snug">
+                              ✅ 登録済み（比較ページで変更）
+                            </span>
+                            <span className="text-[11px] font-bold text-emerald-100 mt-0.5 leading-tight">
+                              基準：{myActiveRecord.registeredGrowth.baseTestTitle}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="leading-snug">
+                              📊 比較してランキングに登録する
+                            </span>
+                            <span className="text-[11px] font-bold text-emerald-100 mt-0.5 leading-tight">
+                              教科別の得点率推移を確認して登録 →
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    </>
+                  ) : (
+                    <p className="text-[11px] text-stone-500 font-bold mt-1">
+                      比較データなし（他回の記録を追加すると比較できます）
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Card 3: 合計得点 */}
+            <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between">
+              <div className="flex items-center justify-between text-xs text-stone-500 mb-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-full bg-sky-100 flex items-center justify-center text-sky-700">
+                    <BookOpen className="w-4 h-4" />
+                  </div>
+                  <span className="font-black text-slate-800 text-xs">合計得点</span>
+                </div>
+                <span className="text-[11px] font-black text-[#1c603a] tabular-nums">
+                  得点率 {scoreRate}%
+                </span>
+              </div>
+              <div>
+                <div className="flex items-baseline gap-1.5 mt-1 flex-wrap">
+                  <span className="text-3xl font-black text-slate-900 tabular-nums">
+                    {personalStanding.totalScore}
+                  </span>
+                  <span className="text-xs font-black text-slate-500 tabular-nums">
+                    / {totalMaxScore}点満点
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#1c603a] font-black mt-1 tabular-nums">
+                  全教科平均：{averageScoreLabel}点
+                </div>
+                {isActiveTestPublished && (
+                  <div className="text-[11px] text-stone-500 font-bold mt-0.5 flex items-center gap-1.5 tabular-nums">
+                    {personalStanding.classAverage !== undefined && (
+                      <>
+                        <span>TOP {PUBLIC_TOP_LIMIT}平均: {personalStanding.classAverage}点</span>
+                        <span aria-hidden="true">·</span>
+                      </>
+                    )}
+                    <span>最高: {personalStanding.classMax ?? personalStanding.totalScore}点</span>
+                  </div>
                 )}
               </div>
             </div>
           </div>
 
-          {/* Card 3: 合計得点 */}
-          <div className="bg-[#fdfbf7] rounded-2xl p-4 border border-stone-200/80 shadow-2xs flex flex-col justify-between">
-            <div className="flex items-center justify-between text-xs text-stone-500 mb-2">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-full bg-sky-100 flex items-center justify-center text-sky-700">
-                  <BookOpen className="w-4 h-4" />
-                </div>
-                <span className="font-black text-slate-800 text-xs">合計得点</span>
+          {/* Compact Full-Width Guidance Bar for Test Comparison & Ranking Registration */}
+          {hasComparableBaseline && (
+            <div className="px-4 py-3 rounded-2xl bg-[#f4f8f5] border border-[#1c603a]/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-black text-slate-800">
+                <TrendingUp className="w-4 h-4 text-[#1c603a] shrink-0" />
+                {myActiveRecord?.registeredGrowth ? (
+                  <span>
+                    成長度ランキングに登録済みです（基準：
+                    <span className="text-[#1c603a]">
+                      {myActiveRecord.registeredGrowth.baseTestTitle}
+                    </span>
+                    ）
+                  </span>
+                ) : (
+                  <span>
+                    過去のテストと詳しく比較して「成長度ランキング」に登録できます
+                  </span>
+                )}
               </div>
-              <span className="text-[11px] font-black text-[#1c603a] tabular-nums">
-                得点率 {scoreRate}%
-              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  openComparePage(activeTestTitle, selectedBaselineRecord?.testTitle)
+                }
+                className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#1c603a] hover:bg-[#154a2c] text-white text-xs sm:text-sm font-black shadow-xs hover:shadow-sm transition-all cursor-pointer shrink-0 text-center"
+              >
+                {myActiveRecord?.registeredGrowth
+                  ? '✅ 比較・登録内容を変更 →'
+                  : '比較・ランキング登録へ →'}
+              </button>
             </div>
-            <div>
-              <div className="flex items-baseline gap-1.5 mt-1 flex-wrap">
-                <span className="text-3xl font-black text-slate-900 tabular-nums">
-                  {personalStanding.totalScore}
-                </span>
-                <span className="text-xs font-black text-slate-500 tabular-nums">
-                  / {totalMaxScore}点満点
-                </span>
-              </div>
-              <div className="text-[11px] text-[#1c603a] font-black mt-1 tabular-nums">
-                全教科平均：{averageScoreLabel}点
-              </div>
-              {isActiveTestPublished && (
-                <div className="text-[11px] text-stone-500 font-bold mt-0.5 flex items-center gap-1.5 tabular-nums">
-                  {personalStanding.classAverage !== undefined && (
-                    <>
-                      <span>TOP {PUBLIC_TOP_LIMIT}平均: {personalStanding.classAverage}点</span>
-                      <span aria-hidden="true">·</span>
-                    </>
-                  )}
-                  <span>最高: {personalStanding.classMax ?? personalStanding.totalScore}点</span>
-                </div>
-              )}
-            </div>
-          </div>
+          )}
         </div>
       ) : (
         <div className="bg-[#fdfbf7] rounded-2xl p-6 text-center border border-stone-200/80">

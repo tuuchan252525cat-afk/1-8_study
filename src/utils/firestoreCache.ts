@@ -20,6 +20,7 @@ export const FIRESTORE_CACHE_KEYS = {
   MATERIALS: 'fs_cache_materials_v1',
   STUDENT_PREDICTIONS: 'fs_cache_student_predictions_v1',
   SUBMISSION_COUNTS: 'fs_cache_submission_counts_v1',
+  ADMIN_TEST_RECORDS: (testKey: string) => `fs_cache_admin_records_${testKey}_v1`,
   MY_TEST_RECORDS: (studentNumber: number) => `fs_cache_test_records_s${studentNumber}_v1`,
   TOP_RANKINGS: (testKey: string) => `fs_cache_top_ranks_${testKey}_v1`,
   TOP_GROWTH: (testKey: string) => `fs_cache_top_growth_${testKey}_v1`,

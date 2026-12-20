@@ -854,6 +854,31 @@ app.get('/api/admin/tests', requireAdmin, (_req, res) => {
   res.json({ tests });
 });
 
+// Admin-only: fetch raw testRecords for a single test title (works both before and after publication)
+app.get('/api/admin/tests/records', requireAdmin, (req, res) => {
+  const testTitle = typeof req.query?.testTitle === 'string' ? req.query.testTitle.trim() : '';
+  if (!testTitle) {
+    return res.status(400).json({ error: '対象のテスト名が指定されていません。' });
+  }
+
+  const data = loadServerStorage();
+  const deletedSet = new Set(data.deletedTestTitles || []);
+  if (deletedSet.has(testTitle)) {
+    return res.json({ testTitle, records: [] });
+  }
+
+  const records = (data.testRecords || []).filter(
+    (r: any) =>
+      r &&
+      typeof r.testTitle === 'string' &&
+      r.testTitle.trim() === testTitle &&
+      Number.isFinite(Number(r.studentNumber)) &&
+      Number(r.studentNumber) !== 999
+  );
+
+  return res.json({ testTitle, records });
+});
+
 app.post('/api/admin/tests', requireAdmin, (req, res) => {
   try {
     const id = typeof req.body?.id === 'string' && req.body.id.trim() ? req.body.id.trim() : `periodic-${Date.now()}`;

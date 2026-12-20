@@ -1283,6 +1283,7 @@ export async function renamePeriodicTestInCloud(
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS);
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES);
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
+    invalidateCachePrefix('fs_cache_admin_records_');
     invalidateCachePrefix('fs_cache_test_records_');
     invalidateCachePrefix('fs_cache_top_');
     invalidateCachePrefix('fs_cache_standing_');
@@ -1343,6 +1344,60 @@ export async function fetchTestSubmissionCountsFromCloud(
     setCachedEntry(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS, counts);
   }
   return counts;
+}
+
+/**
+ * Admin-only helper: fetches submitted testRecords for a SINGLE test title on demand
+ * with TTL local caching so reopening the check modal uses zero extra Firestore reads.
+ */
+export async function fetchAdminTestRecordsFromCloud(
+  testTitle: string,
+  forceRefresh = false
+): Promise<TestRecord[]> {
+  const trimmedTitle = (testTitle || '').trim();
+  if (!trimmedTitle) return [];
+
+  const testKey = toTestLeaderboardId(trimmedTitle);
+  const cacheKey = FIRESTORE_CACHE_KEYS.ADMIN_TEST_RECORDS(testKey);
+
+  if (!forceRefresh) {
+    const cached = getCachedEntry<TestRecord[]>(cacheKey, FIRESTORE_CACHE_TTL_MS);
+    if (cached.hit) return cached.data;
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    return getStaleCachedData<TestRecord[]>(cacheKey) || [];
+  }
+
+  try {
+    const q = query(
+      collection(db, COLLECTIONS.TEST_RECORDS),
+      where('testTitle', '==', trimmedTitle),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    const list: TestRecord[] = [];
+    snap.forEach((d) => {
+      const item = d.data() as TestRecord;
+      if (
+        item &&
+        typeof item.testTitle === 'string' &&
+        item.testTitle.trim() === trimmedTitle &&
+        Number.isFinite(Number(item.studentNumber)) &&
+        Number(item.studentNumber) !== 999
+      ) {
+        list.push({
+          ...item,
+          id: item.id || d.id,
+        });
+      }
+    });
+    setCachedEntry(cacheKey, list);
+    return list;
+  } catch (err: any) {
+    handleFirestoreReadIssue('Admin testRecords fetch', err);
+    return getStaleCachedData<TestRecord[]>(cacheKey) || [];
+  }
 }
 
 /**
@@ -1764,6 +1819,7 @@ export async function registerGrowthForLeaderboardInCloud(
     );
 
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.MY_TEST_RECORDS(targetRecord.studentNumber));
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.ADMIN_TEST_RECORDS(testId));
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.TOP_GROWTH(testId));
     invalidateCachePrefix(`fs_cache_standing_${testId}_`);
   } catch (err: any) {
@@ -1801,6 +1857,7 @@ export async function saveTestRecordToCloud(
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES);
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
     const testKey = toTestLeaderboardId(record.testTitle);
+    invalidateCacheKey(FIRESTORE_CACHE_KEYS.ADMIN_TEST_RECORDS(testKey));
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.TOP_RANKINGS(testKey));
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.TOP_GROWTH(testKey));
     invalidateCachePrefix(`fs_cache_standing_${testKey}_`);
@@ -2367,6 +2424,7 @@ export async function cascadeDeleteTestFromCloud(
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.PERIODIC_TESTS);
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.LEADERBOARD_TITLES);
     invalidateCacheKey(FIRESTORE_CACHE_KEYS.SUBMISSION_COUNTS);
+    invalidateCachePrefix('fs_cache_admin_records_');
     invalidateCachePrefix('fs_cache_test_records_');
     invalidateCachePrefix('fs_cache_top_');
     invalidateCachePrefix('fs_cache_standing_');

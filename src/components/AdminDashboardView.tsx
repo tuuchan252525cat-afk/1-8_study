@@ -32,7 +32,9 @@ import {
   X,
   Loader2,
   RotateCcw,
+  Trophy,
 } from 'lucide-react';
+import { AdminTopStudentsModal } from './AdminTopStudentsModal';
 
 const buildMaxInputDraft = (source?: Record<string, number>): Record<string, string> => {
   const normalized = normalizeSubjectMaxScores(source);
@@ -104,6 +106,9 @@ export const AdminDashboardView: React.FC = () => {
   // Delete confirmation modal state
   const [pendingDeleteTest, setPendingDeleteTest] = useState<AdminTestSummary | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Admin-only top students check modal state (fetched on demand when opened)
+  const [inspectingTest, setInspectingTest] = useState<AdminTestSummary | null>(null);
 
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -204,6 +209,9 @@ export const AdminDashboardView: React.FC = () => {
     const nextState = !test.isPublished;
     try {
       await togglePeriodicTestPublish(test.id, test.title, nextState, test.date);
+      setInspectingTest((prev) =>
+        prev && prev.title === test.title ? { ...prev, isPublished: nextState } : prev
+      );
       showNotice(
         nextState
           ? `「${test.title}」を公開しました（上位${PUBLIC_TOP_LIMIT}位のランキングが即時表示されます）。`
@@ -501,6 +509,15 @@ export const AdminDashboardView: React.FC = () => {
                     </div>
 
                     <div className="flex items-center gap-2 flex-wrap shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setInspectingTest(test)}
+                        className="px-3.5 py-2 rounded-2xl bg-white hover:bg-[#f4f8f5] text-[#1c603a] border border-[#1c603a]/35 text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                      >
+                        <Trophy className="w-3.5 h-3.5" />
+                        <span>上位者の出席番号を確認</span>
+                      </button>
+
                       <button
                         type="button"
                         disabled={isToggling}
@@ -936,6 +953,18 @@ export const AdminDashboardView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      {/* Admin-Only Top Students (Attendance Numbers) Check Modal */}
+      {isAdmin && inspectingTest && (
+        <AdminTopStudentsModal
+          test={inspectingTest}
+          onClose={() => setInspectingTest(null)}
+          onPublish={async (target) => {
+            if (!target.isPublished) {
+              await handleTogglePublish(target);
+            }
+          }}
+        />
       )}
     </div>
   );

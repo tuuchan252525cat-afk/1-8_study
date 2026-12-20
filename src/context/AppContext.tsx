@@ -61,6 +61,11 @@ import {
   isStaticDeployment,
 } from '../utils/navigation';
 import { FIRESTORE_CHUNK_SIZE } from '../utils/fileProcessing';
+import {
+  AdminTestRankingsResult,
+  buildAdminTestRankings,
+  mergeAdminTestRecords,
+} from '../utils/adminRankings';
 
 import {
   saveMaterialToCloud,
@@ -78,6 +83,7 @@ import {
   setPeriodicTestPublishedInCloud,
   renamePeriodicTestInCloud,
   fetchTestSubmissionCountsFromCloud,
+  fetchAdminTestRecordsFromCloud,
   fetchPeriodicTestsFromCloud,
   fetchDeletedTestTitlesFromCloud,
   clearDeletedTestTombstone,
@@ -134,6 +140,10 @@ interface AppContextType {
   isActiveTestPublished: boolean;
   adminTests: AdminTestSummary[];
   refreshAdminTests: (forceRefresh?: boolean) => Promise<void>;
+  fetchAdminTopStudents: (
+    testTitle: string,
+    forceRefresh?: boolean
+  ) => Promise<AdminTestRankingsResult>;
   saveMyScore: (
     testTitle: string,
     testDate: string,
@@ -2738,6 +2748,70 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [isAdmin, isStorageHydrated, periodicTests.length, availableTestTitles.length]);
 
+  // Admin-only: fetch rankings WITH attendance numbers on demand (never called on mount)
+  const fetchAdminTopStudents = async (
+    testTitle: string,
+    forceRefresh = false
+  ): Promise<AdminTestRankingsResult> => {
+    if (!isAdmin) {
+      throw new Error('管理者権限が必要です。');
+    }
+    const trimmedTitle = testTitle.trim();
+    if (!trimmedTitle) {
+      return { scoreRows: [], growthRows: [], totalParticipants: 0, growthParticipants: 0 };
+    }
+
+    if (forceRefresh) {
+      resetFirestoreQuotaFlag();
+    }
+
+    let serverRecords: TestRecord[] = [];
+    if (!isStaticDeployment() && adminToken) {
+      try {
+        const res = await fetch(
+          `/api/admin/tests/records?testTitle=${encodeURIComponent(trimmedTitle)}`,
+          {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.records)) {
+            serverRecords = data.records;
+          }
+        }
+      } catch (e) {
+        console.warn('Admin test records server fetch notice:', e);
+      }
+    }
+
+    let cloudRecords: TestRecord[] = [];
+    try {
+      cloudRecords = await fetchAdminTestRecordsFromCloud(trimmedTitle, forceRefresh);
+      if (isFirestoreQuotaExceeded()) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(QUOTA_LIMIT_MESSAGE);
+      }
+    } catch (e) {
+      console.warn('Admin Firestore records fetch notice:', e);
+    }
+
+    const merged = mergeAdminTestRecords(serverRecords, cloudRecords, trimmedTitle);
+
+    // Apply official admin subjectMaxScores so rates/averages match current schedule config
+    const matchedSchedule = periodicTests.find((p) => p.title.trim() === trimmedTitle);
+    const normalizedRecords = matchedSchedule
+      ? merged.map((r) =>
+          applyOfficialMaxScoresToRecord(r, matchedSchedule.subjectMaxScores, {
+            clampScoresToMax: false,
+            customSubjects,
+          })
+        )
+      : merged;
+
+    return buildAdminTestRankings(normalizedRecords, trimmedTitle, students);
+  };
+
   // Editing functions for /admin & /edit (newly created tests default to isPublished: false)
   const addPeriodicTest = async (
     title: string,
@@ -3366,6 +3440,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isActiveTestPublished,
         adminTests,
         refreshAdminTests,
+        fetchAdminTopStudents,
         saveMyScore,
         addPeriodicTest,
         updatePeriodicTest,
